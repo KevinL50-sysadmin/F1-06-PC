@@ -1,0 +1,20 @@
+diff --git a/ps2xRuntime/CMakeLists.txt b/ps2xRuntime/CMakeLists.txt
+index 4601988..807e3c0 100644
+--- a/ps2xRuntime/CMakeLists.txt
++++ b/ps2xRuntime/CMakeLists.txt
+@@ -804,6 +804,15 @@ if(CMAKE_BUILD_TYPE STREQUAL "Release" OR CMAKE_BUILD_TYPE STREQUAL "RelWithDebI
+     EnableFastReleaseMode(ps2_runtime)
+     EnableFastReleaseMode(ps2EntryRunner)
+ 
++    # Patch 0247: the CodeView record of the .exe names only the PDB file (ps2EntryRunner.pdb), not the absolute path
++    # of the build folder (it ended up in the published .exe). The linker expands %_PDB% itself; the GUID and age that
++    # match the .exe with its PDB do not change, and debuggers and dbghelp still find it next to the .exe.
++    if(MSVC)
++        target_link_options(ps2EntryRunner PRIVATE
++            $<$<OR:$<CONFIG:Release>,$<CONFIG:RelWithDebInfo>>:/PDBALTPATH:%_PDB%>
++        )
++    endif()
++
+     if(WIN32 AND NOT PS2X_SHOW_WINDOWS_CONSOLE)
+         if(MSVC)
+             target_link_options(ps2EntryRunner PRIVATE

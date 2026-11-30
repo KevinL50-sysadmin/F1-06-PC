@@ -1,0 +1,105 @@
+diff --git a/ps2xTest/src/ps2_vu1_tests.cpp b/ps2xTest/src/ps2_vu1_tests.cpp
+index a7dcd47..864c72b 100644
+--- a/ps2xTest/src/ps2_vu1_tests.cpp
++++ b/ps2xTest/src/ps2_vu1_tests.cpp
+@@ -18,6 +18,7 @@
+ #include <cstring>
+ #include <functional>
+ #include <limits>
++#include <string>
+ #include <vector>
+ 
+ namespace
+@@ -299,11 +300,12 @@ namespace
+         std::vector<std::vector<uint8_t>> packets;
+     };
+ 
+-    // A program (lower, upper pairs from pc 0) run `runs` times in A/B mode `mode` by one interpreter (its block
+-    // engine and caches stay from one run to the next, as in the game), each run from the state setup leaves and the
+-    // data qwords `qwords` (from qword 0). One result per run.
+-    std::vector<Vu1RunResult> runVu1Program(TestCase &t, const std::vector<std::array<uint32_t, 2>> &program, int mode,
+-                                            uint32_t runs, const std::function<void(VU1State &)> &setup,
++    // A program (lower, upper pairs from pc 0) run once per entry of `modes`, in that A/B mode, by one interpreter (its
++    // block engine and caches stay from one run to the next, as in the game), each run from the state setup leaves and
++    // the data qwords `qwords` (from qword 0). One result per run.
++    std::vector<Vu1RunResult> runVu1Program(TestCase &t, const std::vector<std::array<uint32_t, 2>> &program,
++                                            const std::vector<int> &modes,
++                                            const std::function<void(VU1State &)> &setup,
+                                             const std::vector<std::array<float, 4>> &qwords)
+     {
+         Vu1Fixture fx;
+@@ -314,11 +316,11 @@ namespace
+         std::memset(fx.code, 0, PS2_VU1_CODE_SIZE);
+         for (uint32_t i = 0; i < program.size(); ++i)
+             writeVuInstructionPair(fx.code, i * 8u, program[i][0], program[i][1]);
+-        g_ps2AbMode.store(mode);
+         VU1Interpreter vu1;
+         std::vector<Vu1RunResult> results;
+-        for (uint32_t run = 0; run < runs; ++run)
++        for (const int mode : modes)
+         {
++            g_ps2AbMode.store(mode);
+             std::memset(fx.data, 0, PS2_VU1_DATA_SIZE);
+             for (uint32_t q = 0; q < qwords.size(); ++q)
+                 writeVuQword(fx.data, q, qwords[q].data());
+@@ -335,6 +337,34 @@ namespace
+         return results;
+     }
+ 
++    // The same program run `runs` times, all in A/B mode `mode`.
++    std::vector<Vu1RunResult> runVu1Program(TestCase &t, const std::vector<std::array<uint32_t, 2>> &program, int mode,
++                                            uint32_t runs, const std::function<void(VU1State &)> &setup,
++                                            const std::vector<std::array<float, 4>> &qwords)
++    {
++        return runVu1Program(t, program, std::vector<int>(runs, mode), setup, qwords);
++    }
++
++    // Patch 0248 (rendimiento-multinucleo L11): one interpreter switching between mode 0 and A/B mode 189 from one run
++    // to the next (0, 189, 0, 189) must leave in every run exactly what A/B mode 189 alone leaves: the memo filled in
++    // mode 0 does not leak into the old path, and the old path does not leave the memo wrong for the next mode 0 run.
++    void checkAlternatingIdleModes(TestCase &t, const char *what, const std::vector<std::array<uint32_t, 2>> &program,
++                                   const std::function<void(VU1State &)> &setup,
++                                   const std::vector<std::array<float, 4>> &qwords,
++                                   const std::vector<Vu1RunResult> &old)
++    {
++        const std::vector<int> modes = {0, ps2vu1ab::kAbIdleSigOld, 0, ps2vu1ab::kAbIdleSigOld};
++        const std::vector<Vu1RunResult> mixed = runVu1Program(t, program, modes, setup, qwords);
++        t.Equals(mixed.size(), modes.size(), std::string(what) + ": one result per run");
++        for (size_t run = 0; run < mixed.size() && run < old.size(); ++run)
++        {
++            t.IsTrue(std::memcmp(&mixed[run].state, &old[run].state, sizeof(VU1State)) == 0 &&
++                         mixed[run].data == old[run].data && mixed[run].packets == old[run].packets,
++                     std::string(what) + ": run " + std::to_string(run) + " (mode " + std::to_string(modes[run]) +
++                         ") should leave exactly what A/B mode 189 alone leaves");
++        }
++    }
++
+     // The same registers, Q, P, ACC, cycle count and pc (MAC and status apart: with nothing reading them the blocks
+     // leave them out, patch 0097), data memory and packets.
+     bool vu1RunsAgree(const Vu1RunResult &a, const Vu1RunResult &b)
+@@ -2127,7 +2157,8 @@ void register_ps2_vu1_tests()
+         // timing state, and the timing states are hashed by words. A program whose second XGKICK waits with a DIV and
+         // FMAC results in flight, and that ends with a DIV and two FMAC results in flight, run four times by one
+         // interpreter (the memo hits from the second run): the same values, cycles, data and packets in mode 0, in
+-        // A/B mode 189 (patch 0241 off) and in A/B mode 3 (the interpreter alone).
++        // A/B mode 189 (patch 0241 off) and in A/B mode 3 (the interpreter alone). Patch 0248: also with one
++        // interpreter switching between mode 0 and A/B mode 189 from one run to the next.
+         tc.Run("VU1 blocks idle cycles through the memo give the interpreter's results", [](TestCase &t)
+         {
+             constexpr uint32_t e = 0x40000000u;
+@@ -2187,6 +2218,7 @@ void register_ps2_vu1_tests()
+                          "mode 0 should leave exactly what A/B mode 189 (before patch 0241) leaves");
+                 t.IsTrue(vu1RunsAgree(fresh[run], interpreter[run]), "mode 0 should agree with the interpreter alone");
+             }
++            checkAlternatingIdleModes(t, "alternating modes", program, setup, qwords, old);
+ 
+             // A 1-qword first packet: the second XGKICK waits only a few cycles, with the first DIV (and FMAC
+             // results) still in flight after the wait (a timing state that is not empty).
+@@ -2206,6 +2238,7 @@ void register_ps2_vu1_tests()
+                 t.IsTrue(vu1RunsAgree(shortFresh[run], shortInterpreter[run]),
+                          "short: mode 0 should agree with the interpreter alone");
+             }
++            checkAlternatingIdleModes(t, "short, alternating modes", program, setup, qwords, shortOld);
+         });
+ 
+         tc.Run("reserved opcodes stop before executing or corrupting state", [](TestCase &t)

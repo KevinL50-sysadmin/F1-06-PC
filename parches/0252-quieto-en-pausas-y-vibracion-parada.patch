@@ -1,0 +1,316 @@
+diff --git a/ps2xRuntime/src/lib/Kernel/Stubs/Pad.cpp b/ps2xRuntime/src/lib/Kernel/Stubs/Pad.cpp
+index 6ff47e1..4f5a95d 100644
+--- a/ps2xRuntime/src/lib/Kernel/Stubs/Pad.cpp
++++ b/ps2xRuntime/src/lib/Kernel/Stubs/Pad.cpp
+@@ -2,6 +2,9 @@
+ #include "Pad.h"
+ #include "../../ps2_pad_win.h"
+ #include "../../ps2_pad_players.h"
++#include "../../ps2_port_context.h"
++#include "../../ps2_rumble_gate.h"
++#include <iostream>
+ #include <cstring>
+ 
+ namespace ps2_stubs
+@@ -673,6 +676,53 @@ namespace ps2_stubs
+         setReturnS32(ctx, 1);
+     }
+ 
++    namespace
++    {
++        // revision-usuario-24nov T3 (S3): the motors go through a ps2x::RumbleGate per port (ps2_rumble_gate.h; it
++        // also sends each command once, as g_lastSmall/Large did): off at once in the photo mode, the pauses and the
++        // replay standing still (ps2x::portMotionFrozenNow, looked at on every pad read and every command), and back
++        // only with the game's next command. [vibracion] in the log when it stops and when it lets the game again.
++        ps2x::RumbleGate g_rumbleGate[kPadPortCount];
++
++        void sendRumble(int port, const ps2x::RumbleCommand &command)
++        {
++            if (command.send)
++                ps2x::setPadPortRumble(port, command.smallMotor * 0.6f, command.largeMotor);
++        }
++
++        void noteRumbleGate(int port, bool wasStopped, bool hadCommand, float lastSmall, float lastLarge)
++        {
++            ps2x::RumbleGate &gate = g_rumbleGate[port];
++            if (!wasStopped && gate.stopped())
++            {
++                std::cout << "[vibracion] puerto " << port << ": motores parados en "
++                          << ps2x::portContextName(ps2x::portContextNow());
++                if (hadCommand)
++                    std::cout << " (el juego tenia pequeno " << lastSmall << ", grande " << lastLarge << ")";
++                else
++                    std::cout << " (el juego no habia mandado nada)";
++                std::cout << "; lo que mande el juego no llega hasta que siga" << std::endl;
++            }
++            else if (wasStopped && !gate.stopped())
++                std::cout << "[vibracion] puerto " << port << ": sigue en "
++                          << ps2x::portContextName(ps2x::portContextNow())
++                          << "; los motores, con lo siguiente que mande el juego" << std::endl;
++        }
++
++        ps2x::RumbleCommand gateRumble(int port, bool command, float smallMotor, float largeMotor)
++        {
++            ps2x::RumbleGate &gate = g_rumbleGate[port];
++            const bool wasStopped = gate.stopped();
++            float lastSmall = 0.0f, lastLarge = 0.0f;
++            const bool hadCommand = gate.lastCommand(lastSmall, lastLarge);
++            const bool stopped = ps2x::portMotionFrozenNow();
++            const ps2x::RumbleCommand out =
++                command ? gate.game(smallMotor, largeMotor, stopped) : gate.hold(stopped);
++            noteRumbleGate(port, wasStopped, hadCommand, lastSmall, lastLarge);
++            return out;
++        }
++    }
++
+     void scePadRead(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+     {
+         const int port = static_cast<int>(getRegU32(ctx, 4));
+@@ -686,6 +736,8 @@ namespace ps2_stubs
+         }
+ 
+         ps2TraceGuestRangeWrite(rdram, dataAddr, 32u, "scePadRead", ctx);
++        if (port >= 0 && port < static_cast<int>(kPadPortCount)) // revision-usuario-24nov T3: stop at once
++            sendRumble(port, gateRumble(port, false, 0.0f, 0.0f));
+         if (!readPadPortData(port, slot, runtime, data, dataAddr))
+         {
+             setReturnS32(ctx, 0);
+@@ -741,7 +793,6 @@ namespace ps2_stubs
+     {
+         uint8_t g_actAlign[kPadPortCount][6] = {{0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu},
+                                                 {0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu}};
+-        float g_lastSmall[kPadPortCount] = {-1.0f, -1.0f}, g_lastLarge[kPadPortCount] = {-1.0f, -1.0f};
+     }
+ 
+     void scePadSetActAlign(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+@@ -769,12 +820,7 @@ namespace ps2_stubs
+                     else if (g_actAlign[port][i] == 1u)
+                         motorLarge = static_cast<float>(data[i]) / 255.0f;
+                 }
+-                if (motorSmall != g_lastSmall[port] || motorLarge != g_lastLarge[port])
+-                {
+-                    g_lastSmall[port] = motorSmall;
+-                    g_lastLarge[port] = motorLarge;
+-                    ps2x::setPadPortRumble(static_cast<int>(port), motorSmall * 0.6f, motorLarge);
+-                }
++                sendRumble(static_cast<int>(port), gateRumble(static_cast<int>(port), true, motorSmall, motorLarge));
+             }
+         setReturnS32(ctx, 1);
+     }
+diff --git a/ps2xRuntime/src/lib/ps2_port_context.h b/ps2xRuntime/src/lib/ps2_port_context.h
+index 3485dd5..b30d9e3 100644
+--- a/ps2xRuntime/src/lib/ps2_port_context.h
++++ b/ps2xRuntime/src/lib/ps2_port_context.h
+@@ -152,6 +152,16 @@ namespace ps2x
+         return game;
+     }
+ 
++    // revision-usuario-24nov T2/T3 (S2, S3): whether what moves without a race step stops: the cockpit camera's speed
++    // shake (func_1FBA18), the driver's hands and helmet (func_22EE60) and the pad's motors (scePadSetActDirect). It
++    // stops in the photo mode, the game's two pause menus and the replay standing still (replayStill: stopped with
++    // K / SELECT, or J / L2 held: no steps); everywhere else it goes on as the game draws it.
++    inline bool portMotionFrozen(PortContext context, bool replayStill)
++    {
++        return context == PortContext::PhotoMode || context == PortContext::RacePaused ||
++               context == PortContext::ReplayPaused || (context == PortContext::Replay && replayStill);
++    }
++
+     inline const char *portContextName(PortContext context)
+     {
+         switch (context)
+@@ -190,4 +200,7 @@ namespace ps2x
+     PortContext gameContext();
+     PortContext portContextNow();
+     bool portAllows(PortFeature feature);
++    // portMotionFrozen with the context of now (without the PC window: the game goes on under it) and the replay's
++    // port speed (replayScrubStill, ps2_replay_scrub.h).
++    bool portMotionFrozenNow();
+ }
+diff --git a/ps2xRuntime/src/lib/ps2_replay_scrub.h b/ps2xRuntime/src/lib/ps2_replay_scrub.h
+index 865b8a6..686e59d 100644
+--- a/ps2xRuntime/src/lib/ps2_replay_scrub.h
++++ b/ps2xRuntime/src/lib/ps2_replay_scrub.h
+@@ -240,4 +240,7 @@ namespace ps2x
+     void setReplayScrubState(int speed, bool muted);
+     void setReplayScrubSeeking(bool seeking);
+     bool replayScrubMuted();
++    // revision-usuario-24nov T2 (S2): the replay on and standing still (stopped with K / SELECT, or J / L2 held: no
++    // steps this frame), as the game's thread last set it (setReplayScrubState's speed 0 or -1, not the jump's frame).
++    bool replayScrubStill();
+ }
+diff --git a/ps2xRuntime/src/lib/ps2_rumble_gate.h b/ps2xRuntime/src/lib/ps2_rumble_gate.h
+new file mode 100644
+index 0000000..0407c01
+--- /dev/null
++++ b/ps2xRuntime/src/lib/ps2_rumble_gate.h
+@@ -0,0 +1,70 @@
++#pragma once
++
++// revision-usuario-24nov T3 (S3, F1 06): the pad's motors while the game stands still. The game drives them with
++// scePadSetActDirect (Kernel/Stubs/Pad.cpp, patch 0105) and its effects run on its frames, not on the race's steps:
++// with the race frozen under the photo mode (or a pause) it went on sending the rumble it had (the pad kept shaking,
++// stopped a second and shook ~5 s more). RumbleGate, one per pad port: stopping (ps2x::portMotionFrozen) turns the
++// motors off at once, without waiting for a game command, and forgets the game's last one; while stopped the game's
++// commands are not sent; after it nothing is sent until the game's next command, which is sent even if it is the one
++// from before the stop. Running, each command is sent once (the same again is not: patch 0105's g_lastSmall/Large).
++namespace ps2x
++{
++    struct RumbleCommand
++    {
++        bool send = false;       // set the motors to these now
++        float smallMotor = 0.0f; // 0..1, as the game's command (before opciones.ini vibracion)
++        float largeMotor = 0.0f;
++    };
++
++    class RumbleGate
++    {
++    public:
++        // Each look at whether the game stands still (every pad read, every game command).
++        RumbleCommand hold(bool stopped)
++        {
++            RumbleCommand out;
++            if (stopped && !m_stopped)
++            {
++                m_stopped = true;
++                m_known = false;
++                out.send = true; // both motors 0
++            }
++            else if (!stopped && m_stopped)
++                m_stopped = false; // nothing yet: the game's next command
++            return out;
++        }
++
++        // A game command (scePadSetActDirect).
++        RumbleCommand game(float smallMotor, float largeMotor, bool stopped)
++        {
++            const RumbleCommand held = hold(stopped);
++            if (m_stopped)
++                return held;
++            RumbleCommand out;
++            if (m_known && smallMotor == m_small && largeMotor == m_large)
++                return out;
++            m_known = true;
++            m_small = smallMotor;
++            m_large = largeMotor;
++            out.send = true;
++            out.smallMotor = smallMotor;
++            out.largeMotor = largeMotor;
++            return out;
++        }
++
++        bool stopped() const { return m_stopped; }
++        // The game's last command sent (for the log), when there is one.
++        bool lastCommand(float &smallMotor, float &largeMotor) const
++        {
++            smallMotor = m_small;
++            largeMotor = m_large;
++            return m_known;
++        }
++
++    private:
++        bool m_stopped = false;
++        bool m_known = false;
++        float m_small = 0.0f;
++        float m_large = 0.0f;
++    };
++}
+diff --git a/ps2xRuntime/src/lib/ps2_runtime.cpp b/ps2xRuntime/src/lib/ps2_runtime.cpp
+index b167cd0..30ffa90 100644
+--- a/ps2xRuntime/src/lib/ps2_runtime.cpp
++++ b/ps2xRuntime/src/lib/ps2_runtime.cpp
+@@ -823,6 +823,11 @@ namespace ps2x
+     {
+         return portFeatureAllowed(feature, portContextNow());
+     }
++
++    bool portMotionFrozenNow()
++    {
++        return portMotionFrozen(portContext(gameContext(), photoModeActive(), false), replayScrubStill());
++    }
+ }
+ 
+ // Aspecto T4: the help bars at the bottom of the picture (ps2_host_overlay.h): the photo mode's when it goes on, the
+@@ -1233,6 +1238,14 @@ namespace ps2x
+         g_replayScrubSeeking.store(seeking, std::memory_order_relaxed);
+     }
+ 
++    bool replayScrubStill()
++    {
++        if (g_replayScrubSeeking.load(std::memory_order_relaxed) || !replayScrubActive())
++            return false;
++        std::lock_guard<std::mutex> lock(g_replayScrubMutex);
++        return g_replayScrubSpeed <= 0;
++    }
++
+     bool replayScrubMuted()
+     {
+         return g_replayScrubMuted.load(std::memory_order_relaxed) || g_replayScrubSeeking.load(std::memory_order_relaxed);
+diff --git a/ps2xTest/src/pad_input_tests.cpp b/ps2xTest/src/pad_input_tests.cpp
+index 2f02ef2..92b4df5 100644
+--- a/ps2xTest/src/pad_input_tests.cpp
++++ b/ps2xTest/src/pad_input_tests.cpp
+@@ -3,6 +3,7 @@
+ #include "ps2_syscalls.h"
+ #include "Stubs/Pad.h"
+ #include "ps2_pad_players.h"
++#include "ps2_rumble_gate.h"
+ 
+ #include <vector>
+ #include <cstdint>
+@@ -695,5 +696,56 @@ void register_pad_input_tests()
+             t.Equals(ps2x::rumbleIntensityFromText("mucha"), 100, "not a number: 100 %");
+             t.Equals(ps2x::rumbleIntensityFromText("150"), 100, "clamped to 100");
+         });
++
++        // revision-usuario-24nov T3 (S3): the photo mode and the pauses stop the motors at once and forget the game's
++        // last command; after them only the game's next command moves them again.
++        tc.Run("the rumble gate passes the game's commands once each while running", [](TestCase &t)
++               {
++            ps2x::RumbleGate gate;
++            ps2x::RumbleCommand c = gate.game(0.6f, 0.5f, false);
++            t.IsTrue(c.send, "the first command is sent");
++            t.Equals(c.smallMotor, 0.6f, "its small motor");
++            t.Equals(c.largeMotor, 0.5f, "its large motor");
++            t.IsFalse(gate.game(0.6f, 0.5f, false).send, "the same again is not sent");
++            c = gate.game(0.0f, 0.2f, false);
++            t.IsTrue(c.send && c.smallMotor == 0.0f && c.largeMotor == 0.2f, "a change is sent");
++            t.IsFalse(gate.hold(false).send, "running: the check alone sends nothing");
++        });
++
++        tc.Run("the rumble gate stops the motors at once and ignores the game while stopped", [](TestCase &t)
++               {
++            ps2x::RumbleGate gate;
++            gate.game(0.6f, 1.0f, false);
++            ps2x::RumbleCommand c = gate.hold(true);
++            t.IsTrue(c.send, "stopping sends at once, without a game command");
++            t.Equals(c.smallMotor, 0.0f, "small motor off");
++            t.Equals(c.largeMotor, 0.0f, "large motor off");
++            t.IsTrue(gate.stopped(), "stopped");
++            t.IsFalse(gate.hold(true).send, "the zero is sent once");
++            t.IsFalse(gate.game(0.6f, 1.0f, true).send, "the stale command is not sent");
++            t.IsFalse(gate.game(0.0f, 0.8f, true).send, "nor a new one while stopped");
++            ps2x::RumbleGate fresh;
++            c = fresh.game(0.6f, 1.0f, true);
++            t.IsTrue(c.send && c.smallMotor == 0.0f && c.largeMotor == 0.0f,
++                     "a game command that finds it stopping turns the motors off instead");
++        });
++
++        tc.Run("after the stop the rumble comes back only with the game's next command", [](TestCase &t)
++               {
++            ps2x::RumbleGate gate;
++            gate.game(0.6f, 1.0f, false);
++            gate.hold(true);
++            gate.game(0.6f, 1.0f, true);
++            t.IsFalse(gate.hold(false).send, "leaving does not bring back the stale rumble");
++            t.IsFalse(gate.stopped(), "running again");
++            ps2x::RumbleCommand c = gate.game(0.6f, 1.0f, false);
++            t.IsTrue(c.send && c.smallMotor == 0.6f && c.largeMotor == 1.0f,
++                     "the game's next command is sent even if it is the one before the stop");
++            t.IsFalse(gate.game(0.6f, 1.0f, false).send, "and then once only");
++            gate.hold(true);
++            gate.hold(false);
++            c = gate.game(0.0f, 0.0f, false);
++            t.IsTrue(c.send && c.smallMotor == 0.0f && c.largeMotor == 0.0f, "an off command after it is sent too");
++        });
+     });
+ }

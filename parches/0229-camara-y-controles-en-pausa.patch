@@ -1,0 +1,329 @@
+diff --git a/ps2xRuntime/include/ps2_options.h b/ps2xRuntime/include/ps2_options.h
+index 172966a..09bc562 100644
+--- a/ps2xRuntime/include/ps2_options.h
++++ b/ps2xRuntime/include/ps2_options.h
+@@ -140,7 +140,9 @@ namespace ps2x
+     // False (and nothing changes) for an unknown key, a forced option or a bad value. supersampling under 4 turns
+     // alta_resolucion off (the double resolution output needs 4 samples or more). Controles personalizados T1: a
+     // driving action's button (gameOptionsPageKeys(6)) held by another action swaps them (false if that one is forced),
+-    // so two actions never share a button; makeOptionsMenuModel, parseOptions and the resets keep that too.
++    // so two actions never share a button; makeOptionsMenuModel, parseOptions and the resets keep that too (if only the
++    // camera, boton_camara, shares one, it moves to triangle or to the button left free, with no warning:
++    // controles-en-pausa S5).
+     bool setMenuOption(OptionsMenuModel &model, const std::string &key, const std::string &value);
+     // Back to the saved values, or to the defaults of the mode (not saved yet); forced options do not change.
+     void discardMenuChanges(OptionsMenuModel &model);
+diff --git a/ps2xRuntime/src/lib/ps2_options.cpp b/ps2xRuntime/src/lib/ps2_options.cpp
+index cc6188d..2cbdfdd 100644
+--- a/ps2xRuntime/src/lib/ps2_options.cpp
++++ b/ps2xRuntime/src/lib/ps2_options.cpp
+@@ -129,18 +129,66 @@ namespace ps2x
+             return true;
+         }
+ 
+-        // Two actions on one button (a file written by hand, a variable): the actions that are not forced take the
+-        // defaults of the mode; if a forced one still shares a button, each other action that does takes the first
+-        // free button, in the order of its choices. False when nothing changes.
+-        bool repairDrivingButtons(std::map<std::string, std::string> &values,
+-                                  const std::map<std::string, std::string> &forced, bool development)
++        // controles-en-pausa S5: the camera (the last key of page 6, the game's triangle) on the button of one of the
++        // five driving actions, those five on different buttons and the camera not forced (a settings.ini from before
++        // boton_camara with an action on triangle, or one written by hand): the camera takes triangle if it is free or,
++        // if not, the button the action on triangle leaves free (its game button; if another action has that one, that
++        // one's, and so on), as asentarCamara does in src/f1_overrides.cpp. False when it does not apply.
++        bool settleDrivingCamera(std::map<std::string, std::string> &values,
++                                 const std::map<std::string, std::string> &forced)
+         {
+-            if (drivingButtonsDistinct(values))
++            const std::vector<std::string> &keys = gameOptionsPageKeys(6);
++            const std::string &camera = keys.back();
++            if (forced.count(camera) != 0u)
++                return false;
++            std::set<std::string> buttons;
++            bool shared = false;
++            for (size_t i = 0u; i + 1u < keys.size(); ++i)
++            {
++                const std::string &button = values[keys[i]];
++                if (!buttons.insert(button).second)
++                    return false;
++                shared = shared || button == values[camera];
++            }
++            if (!shared)
++                return false;
++            std::string free = "triangulo";
++            for (size_t step = 0u; step < keys.size() && buttons.count(free) != 0u; ++step)
++                for (size_t i = 0u; i + 1u < keys.size(); ++i)
++                    if (values[keys[i]] == free)
++                    {
++                        free = findSpec(keys[i])->defaultValue;
++                        break;
++                    }
++            if (buttons.count(free) != 0u)
+                 return false;
++            values[camera] = free;
++            return true;
++        }
++
++        enum class DrivingRepair
++        {
++            none,   // every action on its own button
++            camera, // only the camera moved (settleDrivingCamera): no warning
++            reset,  // back to the defaults of the mode
++        };
++
++        // Two actions on one button (a file written by hand, a variable): only the camera moves if it is the one that
++        // shares (settleDrivingCamera); if not, the actions that are not forced take the defaults of the mode; if a
++        // forced one still shares a button, each other action that does takes the first free button, in the order of
++        // its choices.
++        DrivingRepair repairDrivingButtons(std::map<std::string, std::string> &values,
++                                           const std::map<std::string, std::string> &forced, bool development)
++        {
++            if (drivingButtonsDistinct(values))
++                return DrivingRepair::none;
++            if (settleDrivingCamera(values, forced))
++                return DrivingRepair::camera;
+             const std::vector<std::string> &keys = gameOptionsPageKeys(6);
+             for (const std::string &key : keys)
+                 if (forced.count(key) == 0u)
+                     values[key] = optionDefault(*findSpec(key), development);
++            settleDrivingCamera(values, forced); // a forced action on triangle: the camera as above
+             for (const std::string &key : keys)
+             {
+                 if (forced.count(key) != 0u)
+@@ -162,7 +210,7 @@ namespace ps2x
+                         break;
+                     }
+             }
+-            return true;
++            return DrivingRepair::reset;
+         }
+     }
+ 
+@@ -317,8 +365,8 @@ namespace ps2x
+             {"boton_acelerar", "PS2X_BOTON_ACELERAR", "cruz", drivingButtonChoices(), 0, 0,
+              "Boton de acelerar al conducir: cruz, cuadrado, circulo, l1, r1, l2, r2 o triangulo (cruz en el juego\n"
+              "original). Cada boton es de una sola accion: si dos acciones de conduccion tienen el mismo, todas\n"
+-             "vuelven a las del juego original. Con triangulo (la camara del juego), la camara pasa al boton que la\n"
+-             "accion deja libre. En repeticiones, modo foto, pausa y menus los botones hacen lo de siempre."},
++             "vuelven a las del juego original (si solo la camara comparte boton, pasa a triangulo o al que quede\n"
++             "libre). En repeticiones, modo foto, pausa y menus los botones hacen lo de siempre."},
+             {"boton_frenar", "PS2X_BOTON_FRENAR", "cuadrado", drivingButtonChoices(), 0, 0,
+              "Boton de frenar (y de marcha atras con el coche parado): los mismos valores (cuadrado en el juego)."},
+             {"boton_subir_marcha", "PS2X_BOTON_SUBIR_MARCHA", "r2", drivingButtonChoices(), 0, 0,
+@@ -327,6 +375,9 @@ namespace ps2x
+              "Boton de bajar de marcha: los mismos valores (l2 en el juego)."},
+             {"boton_mirar_atras", "PS2X_BOTON_MIRAR_ATRAS", "r1", drivingButtonChoices(), 0, 0,
+              "Boton de mirar atras: los mismos valores (r1 en el juego)."},
++            // controles-en-pausa S2: the camera, the sixth action (the game's triangle).
++            {"boton_camara", "PS2X_BOTON_CAMARA", "triangulo", drivingButtonChoices(), 0, 0,
++             "Boton de cambiar la camara: los mismos valores (triangulo en el juego)."},
+         };
+         return specs;
+     }
+@@ -474,7 +525,7 @@ namespace ps2x
+             }
+             result.values[spec->key] = value;
+         }
+-        if (repairDrivingButtons(result.values, {}, development))
++        if (repairDrivingButtons(result.values, {}, development) == DrivingRepair::reset)
+             result.warnings.push_back(where + " dos acciones de conduccion con el mismo boton; los botones de "
+                                               "conduccion vuelven a los del juego original");
+         return result;
+@@ -729,7 +780,8 @@ namespace ps2x
+             {"aspecto", "tamano_ventana", "gs"},
+             {"red_puerto", "red_calidad", "red_publicas"},
+             {}, // 5: the PC OPTIONS list
+-            {"boton_acelerar", "boton_frenar", "boton_subir_marcha", "boton_bajar_marcha", "boton_mirar_atras"},
++            {"boton_acelerar", "boton_frenar", "boton_subir_marcha", "boton_bajar_marcha", "boton_mirar_atras",
++             "boton_camara"},
+         };
+         return page > 0 && static_cast<size_t>(page) < pages.size() ? pages[static_cast<size_t>(page)] : pages[0];
+     }
+diff --git a/ps2xRuntime/src/lib/ps2_options_menu.cpp b/ps2xRuntime/src/lib/ps2_options_menu.cpp
+index 4342400..704275e 100644
+--- a/ps2xRuntime/src/lib/ps2_options_menu.cpp
++++ b/ps2xRuntime/src/lib/ps2_options_menu.cpp
+@@ -62,8 +62,8 @@ namespace
+     }
+ 
+     constexpr const char *kDrivingButtonHint =
+-        "El botón de esta acción al conducir. Si otra acción lo tiene, se intercambian. Con Triángulo (la cámara), la "
+-        "cámara pasa al botón que deja libre. En repeticiones, modo foto, pausa y menús los botones hacen lo de siempre.";
++        "El botón de esta acción al conducir. Si otra acción lo tiene, se intercambian. En repeticiones, modo foto, "
++        "pausa y menús los botones hacen lo de siempre.";
+ 
+     const std::vector<Section> &sections()
+     {
+@@ -188,7 +188,10 @@ namespace
+               {"boton_frenar", "Frenar", drivingButtons(), kDrivingButtonHint},
+               {"boton_subir_marcha", "Subir marcha", drivingButtons(), kDrivingButtonHint},
+               {"boton_bajar_marcha", "Bajar marcha", drivingButtons(), kDrivingButtonHint},
+-              {"boton_mirar_atras", "Mirar atrás", drivingButtons(), kDrivingButtonHint}}},
++              {"boton_mirar_atras", "Mirar atrás", drivingButtons(), kDrivingButtonHint},
++              // controles-en-pausa S2: the camera, the sixth action (the game's triangle).
++              {"boton_camara", "Cámara", drivingButtons(), "El botón que cambia la cámara al conducir. Si otra acción "
++               "lo tiene, se intercambian. En repeticiones, modo foto, pausa y menús los botones hacen lo de siempre."}}},
+         };
+         return list;
+     }
+diff --git a/ps2xTest/src/ps2_options_menu_tests.cpp b/ps2xTest/src/ps2_options_menu_tests.cpp
+index 00d3f42..3029c03 100644
+--- a/ps2xTest/src/ps2_options_menu_tests.cpp
++++ b/ps2xTest/src/ps2_options_menu_tests.cpp
+@@ -293,10 +293,11 @@ void register_ps2_options_menu_tests()
+                      "PC SETTINGS: its eleven rows");
+             t.IsTrue(ps2x::gameOptionsPageKeys(3) == Keys{"aspecto", "tamano_ventana", "gs"}, "PC DISPLAY");
+             t.IsTrue(ps2x::gameOptionsPageKeys(4) == Keys{"red_puerto", "red_calidad", "red_publicas"}, "PC NETPLAY");
+-            // Controles personalizados T1: PC CONTROLS, page 6 (5 is the PC OPTIONS list, without DEFAULT VALUES).
++            // Controles personalizados T1: PC CONTROLS, page 6 (5 is the PC OPTIONS list, without DEFAULT VALUES);
++            // controles-en-pausa S2: the camera is its sixth row.
+             t.IsTrue(ps2x::gameOptionsPageKeys(6) == Keys{"boton_acelerar", "boton_frenar", "boton_subir_marcha",
+-                                                           "boton_bajar_marcha", "boton_mirar_atras"},
+-                     "PC CONTROLS: its five rows");
++                                                           "boton_bajar_marcha", "boton_mirar_atras", "boton_camara"},
++                     "PC CONTROLS: its six rows");
+             t.IsTrue(ps2x::gameOptionsPageKeys(0).empty() && ps2x::gameOptionsPageKeys(5).empty() &&
+                          ps2x::gameOptionsPageKeys(7).empty() && ps2x::gameOptionsPageKeys(-1).empty(),
+                      "the game's own page, the PC OPTIONS list and unknown pages: none");
+@@ -736,7 +737,7 @@ void register_ps2_options_menu_tests()
+         {
+             const std::vector<std::pair<const char *, const char *>> defaults = {
+                 {"boton_acelerar", "cruz"}, {"boton_frenar", "cuadrado"}, {"boton_subir_marcha", "r2"},
+-                {"boton_bajar_marcha", "l2"}, {"boton_mirar_atras", "r1"}};
++                {"boton_bajar_marcha", "l2"}, {"boton_mirar_atras", "r1"}, {"boton_camara", "triangulo"}};
+             for (const auto &[key, value] : defaults)
+             {
+                 t.Equals(ps2x::parseOptions("").values.at(key), std::string(value), std::string(key) + ": the game's");
+@@ -824,6 +825,109 @@ void register_ps2_options_menu_tests()
+             t.Equals(forced.current.at("boton_mirar_atras"), std::string("triangulo"), "the variable sets it");
+         });
+ 
++        // controles-en-pausa S2/S3: the camera (the game's triangle) is a sixth driving action, with the same eight
++        // buttons and the same swaps.
++        tc.Run("the camera is a sixth driving action", [](TestCase &t)
++        {
++            t.Equals(ps2x::parseOptions("").values.at("boton_camara"), std::string("triangulo"), "the game's: triangle");
++            t.Equals(fileValue("", "boton_camara", true), std::string("triangulo"), "also in development");
++            t.IsTrue(contains(ps2x::defaultOptionsText(false), "boton_camara = triangulo\n"), "the template has it");
++            const ps2x::OptionsFile file = ps2x::parseOptions("boton_camara = circulo\n");
++            t.IsTrue(file.warnings.empty(), "a free button gives no warning");
++            std::map<std::string, std::string> variables;
++            for (const ps2x::EnvironmentSetting &setting : ps2x::optionsEnvironment(file, environmentOf({})))
++                variables[setting.variable] = setting.value;
++            t.Equals(variables["PS2X_BOTON_CAMARA"], std::string("circulo"), "boton_camara -> PS2X_BOTON_CAMARA");
++            const ps2x::OptionsFile bad = ps2x::parseOptions("boton_camara = l3\n");
++            t.Equals(bad.warnings.size(), size_t{1u}, "a button off the list warns");
++            t.Equals(bad.values.at("boton_camara"), std::string("triangulo"), "and takes the default");
++
++            ps2x::OptionsMenuModel model = ps2x::makeOptionsMenuModel("", false, {}, environmentOf({}));
++            float value = -99.0f;
++            t.IsTrue(ps2x::menuOptionNumber(model, "boton_camara", value), "a number for the game's row");
++            t.Equals(value, 7.0f, "triangle: the last choice");
++            t.IsTrue(ps2x::setMenuOption(model, "boton_camara", "cruz"), "cross for the camera");
++            t.Equals(model.current.at("boton_camara"), std::string("cruz"), "the camera is cross");
++            t.Equals(model.current.at("boton_acelerar"), std::string("triangulo"), "accelerate takes triangle");
++            t.IsTrue(ps2x::setMenuOptionNumber(model, "boton_frenar", 0.0f), "cross for braking");
++            t.Equals(model.current.at("boton_frenar"), std::string("cruz"), "brake is cross");
++            t.Equals(model.current.at("boton_camara"), std::string("cuadrado"), "the camera takes square");
++            t.IsTrue(ps2x::menuOptionNumber(model, "boton_camara", value), "its row");
++            t.Equals(value, 1.0f, "square: the second choice");
++            const std::string saved = ps2x::rewriteOptionsText("", ps2x::menuValuesToSave(model), false);
++            t.Equals(fileValue(saved, "boton_camara"), std::string("cuadrado"), "CONFIRM writes it");
++            t.Equals(fileValue(saved, "boton_acelerar"), std::string("triangulo"), "and the swapped action");
++            t.IsTrue(ps2x::parseOptions(saved).warnings.empty(), "the file reads back without warnings");
++
++            const Environment environment = {{"PS2X_BOTON_CAMARA", "l1"}};
++            const ps2x::OptionsMenuModel forced = ps2x::makeOptionsMenuModel(
++                "", false, ps2x::optionsForcedByEnvironment(environmentOf(environment)), environmentOf(environment));
++            t.Equals(forced.current.at("boton_camara"), std::string("l1"), "the variable sets it");
++        });
++
++        // controles-en-pausa S5: a settings.ini from before the camera row (no boton_camara, so triangle) with another
++        // action on triangle gives the camera the button that action leaves free, as controles-en-carrera T3 did, with
++        // no warning and nothing else changed; the same for a camera written on a driving action's button.
++        tc.Run("the camera moves to the free button when it shares one with a driving action", [](TestCase &t)
++        {
++            const std::string old = "boton_mirar_atras = triangulo\nfov = 10\n";
++            const ps2x::OptionsFile file = ps2x::parseOptions(old);
++            t.IsTrue(file.warnings.empty(), "no warning");
++            t.Equals(file.values.at("boton_camara"), std::string("r1"), "the camera takes R1, which look back left");
++            t.Equals(file.values.at("boton_mirar_atras"), std::string("triangulo"), "look back keeps triangle");
++            const std::vector<std::pair<const char *, const char *>> others = {
++                {"boton_acelerar", "cruz"}, {"boton_frenar", "cuadrado"}, {"boton_subir_marcha", "r2"},
++                {"boton_bajar_marcha", "l2"}, {"fov", "10"}};
++            for (const auto &[key, value] : others)
++                t.Equals(file.values.at(key), std::string(value), std::string(key) + ": unchanged");
++            const ps2x::OptionsMenuModel model = ps2x::makeOptionsMenuModel(old, false, {}, environmentOf({}));
++            t.Equals(model.saved.at("boton_camara"), std::string("r1"), "the menu opens with the camera on R1");
++            t.IsTrue(model.current == model.saved, "with nothing to save");
++            const std::string saved = ps2x::rewriteOptionsText(old, ps2x::menuValuesToSave(model), false);
++            t.Equals(fileValue(saved, "boton_camara"), std::string("r1"), "CONFIRM writes it");
++            t.Equals(fileValue(saved, "boton_mirar_atras"), std::string("triangulo"), "and keeps look back");
++            t.IsTrue(ps2x::parseOptions(saved).warnings.empty(), "the file reads back without warnings");
++
++            const Environment environment = {{"PS2X_BOTON_MIRAR_ATRAS", "triangulo"}};
++            const ps2x::OptionsMenuModel forced = ps2x::makeOptionsMenuModel(
++                "", false, ps2x::optionsForcedByEnvironment(environmentOf(environment)), environmentOf(environment));
++            t.Equals(forced.current.at("boton_camara"), std::string("r1"), "a variable on triangle: the same");
++
++            // The chain: accelerate on triangle leaves cross free, but look back has it, and leaves R1.
++            const ps2x::OptionsFile chain = ps2x::parseOptions("boton_mirar_atras = cruz\nboton_acelerar = triangulo\n");
++            t.IsTrue(chain.warnings.empty(), "chain: no warning");
++            t.Equals(chain.values.at("boton_camara"), std::string("r1"), "chain: the camera takes R1");
++            t.Equals(chain.values.at("boton_acelerar"), std::string("triangulo"), "chain: accelerate keeps triangle");
++            t.Equals(chain.values.at("boton_mirar_atras"), std::string("cruz"), "chain: look back keeps cross");
++            const ps2x::OptionsFile one = ps2x::parseOptions("boton_acelerar = triangulo\n");
++            t.Equals(one.values.at("boton_camara"), std::string("cruz"), "accelerate on triangle: the camera on cross");
++
++            // A camera written on a driving action's button: back to triangle if free, else the button left free.
++            const ps2x::OptionsFile same = ps2x::parseOptions("boton_camara = r1\n");
++            t.IsTrue(same.warnings.empty(), "explicit duplicate: no warning");
++            t.Equals(same.values.at("boton_camara"), std::string("triangulo"), "the camera goes to the free triangle");
++            t.Equals(same.values.at("boton_mirar_atras"), std::string("r1"), "look back keeps R1");
++            const ps2x::OptionsFile taken = ps2x::parseOptions("boton_camara = r1\nboton_frenar = triangulo\n");
++            t.IsTrue(taken.warnings.empty(), "triangle taken: no warning");
++            t.Equals(taken.values.at("boton_camara"), std::string("cuadrado"), "the camera takes square, brake's");
++            t.Equals(taken.values.at("boton_frenar"), std::string("triangulo"), "brake keeps triangle");
++
++            // A forced camera on a driving action's button: that action moves, as with any forced action.
++            const Environment camera = {{"PS2X_BOTON_CAMARA", "r1"}};
++            const ps2x::OptionsMenuModel forcedCamera = ps2x::makeOptionsMenuModel(
++                "", false, ps2x::optionsForcedByEnvironment(environmentOf(camera)), environmentOf(camera));
++            t.Equals(forcedCamera.current.at("boton_camara"), std::string("r1"), "the forced camera keeps R1");
++            t.Equals(forcedCamera.current.at("boton_mirar_atras"), std::string("circulo"), "look back takes circle");
++
++            // Two of the five on one button: everything back to the game's, with the warning, the camera too.
++            const ps2x::OptionsFile both =
++                ps2x::parseOptions("boton_frenar = l1\nboton_mirar_atras = l1\nboton_camara = cruz\n");
++            t.Equals(both.warnings.size(), size_t{1u}, "two driving actions on one button warn");
++            t.IsTrue(contains(both.warnings.back(), "mismo boton"), "saying why");
++            t.Equals(both.values.at("boton_camara"), std::string("triangulo"), "the camera back to triangle");
++            t.Equals(both.values.at("boton_frenar"), std::string("cuadrado"), "brake back to square");
++        });
++
+         // Controles personalizados T1 (S3): choosing a button another action holds swaps them; two actions never share
+         // a button.
+         tc.Run("choosing a button another driving action holds swaps the two", [](TestCase &t)
+@@ -887,7 +991,7 @@ void register_ps2_options_menu_tests()
+         {
+             const std::vector<std::pair<const char *, const char *>> defaults = {
+                 {"boton_acelerar", "cruz"}, {"boton_frenar", "cuadrado"}, {"boton_subir_marcha", "r2"},
+-                {"boton_bajar_marcha", "l2"}, {"boton_mirar_atras", "r1"}};
++                {"boton_bajar_marcha", "l2"}, {"boton_mirar_atras", "r1"}, {"boton_camara", "triangulo"}};
+             // The last one: a bad value takes the default (cross), which brake also has.
+             const std::vector<std::pair<const char *, size_t>> files = {
+                 {"boton_acelerar = r2\n", 1u}, {"boton_frenar = l1\nboton_mirar_atras = l1\nfov = 10\n", 1u},
+diff --git a/ps2xTest/src/ps2_user_paths_tests.cpp b/ps2xTest/src/ps2_user_paths_tests.cpp
+index 302b82a..bcf94de 100644
+--- a/ps2xTest/src/ps2_user_paths_tests.cpp
++++ b/ps2xTest/src/ps2_user_paths_tests.cpp
+@@ -748,7 +748,8 @@ void register_ps2_user_paths_tests()
+                          std::string("key line of ") + spec.key);
+                 t.IsTrue(spec.comment != nullptr && spec.comment[0] != '\0', std::string("comment of ") + spec.key);
+             }
+-            t.Equals(ps2x::optionSpecs().size(), size_t{35}, "thirty-five options (fase 5: fifteen more; lejania: two; vigilante: one; controles: five; audio: one)");
++            t.Equals(ps2x::optionSpecs().size(), size_t{36},
++                     "thirty-six options (fase 5: fifteen more; lejania: two; vigilante: one; controles: six; audio: one)");
+ 
+             const std::string development = ps2x::defaultOptionsText(true);
+             const ps2x::OptionsFile parsedDevelopment = ps2x::parseOptions(development, "opciones.ini", true);

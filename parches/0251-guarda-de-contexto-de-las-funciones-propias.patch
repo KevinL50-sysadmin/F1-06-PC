@@ -1,0 +1,425 @@
+diff --git a/ps2xRuntime/src/lib/ps2_options_menu.cpp b/ps2xRuntime/src/lib/ps2_options_menu.cpp
+index 1097989..313e833 100644
+--- a/ps2xRuntime/src/lib/ps2_options_menu.cpp
++++ b/ps2xRuntime/src/lib/ps2_options_menu.cpp
+@@ -8,6 +8,7 @@
+ #include "ps2_pad_players.h"
+ #include "ps2_photo.h"
+ #include "ps2_photo_mode.h"
++#include "ps2_port_context.h"
+ #include "ps2_runtime.h"
+ #include "ps2x/iop/iop_spu2_audio.h"
+ #include "runtime/gs/gs_gpu_bridge.h"
+@@ -768,7 +769,8 @@ void PS2OptionsMenu::update(PS2Runtime &runtime)
+ 
+     // Fase 5 (T9): tecla_hud moves the HUD to its next mode (not saved; CONFIRM or Guardar save it), not while this menu
+     // is open nor in the photo mode (it hides the HUD itself). The game reads the mode in its next frame.
+-    if (!s.open && !ps2x::photoModeActive())
++    // revision-usuario-24nov T1: through the guard (ps2_port_context.h: not in the photo mode nor the PC window).
++    if (!s.open && ps2x::portAllows(ps2x::PortFeature::HudKey))
+     {
+         ensureModel(s);
+         if (const int key = hudKeyCode(valueOf(s.model.current, "tecla_hud")); key != KEY_NULL && IsKeyPressed(key))
+diff --git a/ps2xRuntime/src/lib/ps2_pad.cpp b/ps2xRuntime/src/lib/ps2_pad.cpp
+index daaff8d..b854582 100644
+--- a/ps2xRuntime/src/lib/ps2_pad.cpp
++++ b/ps2xRuntime/src/lib/ps2_pad.cpp
+@@ -5,6 +5,7 @@
+ #include "ps2_netplay.h"
+ #include "ps2_options_menu.h"
+ #include "ps2_photo_mode.h"
++#include "ps2_port_context.h"
+ #include "ps2_replay_scrub.h"
+ #include "ps2_user_paths.h"
+ 
+@@ -1219,15 +1220,17 @@ bool PSPadBackend::readState(int port, int /*slot*/, uint8_t *data, size_t size)
+     // Foto y repeticion T3: the game does not see R3 where it turns the photo mode on (ps2_runtime.cpp) nor L3 in the
+     // replay, where it shows or hides the help bar. Nativizacion T18: L3+R3 held together open nothing (T17), so they
+     // reach the game as any other buttons.
++    // revision-usuario-24nov T1: only where the guard lets them act (under the replay's pause menu they are the game's).
+     const bool replay = ps2x::replayScrubActive();
+-    pressed = ps2x::hidePhotoModeStickButtons(pressed, ps2x::photoModeReady(), replay);
++    const bool helpBar = replay && ps2x::portAllows(ps2x::PortFeature::HelpBarToggle);
++    pressed = ps2x::hidePhotoModeStickButtons(pressed, ps2x::photoModeReady(), helpBar);
+     if ((pressed & ps2x::kPadL3) == 0u)
+         value[kL3] = 0.0f;
+     if ((pressed & ps2x::kPadR3) == 0u)
+         value[kR3] = 0.0f;
+     // Fase 5 (T14): in the replay L2, R2 and SELECT rewind, fast-forward and pause it (ps2_runtime.cpp): the game sees
+     // none of them.
+-    if (replay)
++    if (replay && ps2x::portAllows(ps2x::PortFeature::ReplayScrub))
+     {
+         pressed = static_cast<uint16_t>(pressed & ~((1u << kL2) | (1u << kR2) | (1u << kSelect)));
+         value[kL2] = value[kR2] = value[kSelect] = 0.0f;
+diff --git a/ps2xRuntime/src/lib/ps2_port_context.h b/ps2xRuntime/src/lib/ps2_port_context.h
+new file mode 100644
+index 0000000..3485dd5
+--- /dev/null
++++ b/ps2xRuntime/src/lib/ps2_port_context.h
+@@ -0,0 +1,193 @@
++#pragma once
++
++#include <cstdint>
++
++// revision-usuario-24nov T1 (S6, S7, F1 06): one guard for every input the port adds. The game's thread tells where
++// the game is (classifyGame, from what it reads of *0x3FE3EC and the player's HUD on each pad read; src/f1_overrides.cpp)
++// and each trigger asks portFeatureAllowed(feature, context) before acting: the photo mode's key and R3, the pause
++// menu's PHOTO MODE, the free camera's buttons, L3's help bar, the replay's rewind, the HUD's key, the photos' key, F10
++// and F11, PC CONTROLS' assign-by-press and the button remap (CAMERA too). The table below is the rule of
++// odd/tasks/revision-usuario-24nov.md (T1) and ROADMAP.md: a new feature adds its row here and its test covers the
++// contexts where it must not act (scripts/probar-contextos.sh extracts the block between the markers and checks
++// every cell).
++// PS2X-CONTEXTOS-PURO-INICIO
++namespace ps2x
++{
++    enum class PortContext : uint8_t
++    {
++        FrontEnd,     // the game's menus (no race), also the race's set-up and the way back
++        Loading,      // a loading screen, or the game has not read the pad lately (videos, boot)
++        Garage,       // the garage of the GP weekend or the time trial (the player's car state 7)
++        Driving,      // a race running (grid, track, pits), also split screen
++        Results,      // the race over, a notice waiting for a press (classification, retired, disqualified)
++        RacePaused,   // the game's pause menu in a race (pause.server_state() 3)
++        Replay,       // the game's replay playing (also stopped with K / SELECT, the port's pause)
++        ReplayPaused, // the game's pause menu in the replay
++        PhotoMode,    // the port's photo mode on (the race or the replay frozen under it)
++        PcMenu,       // the port's own options window (ImGui) open
++    };
++    constexpr int kPortContextCount = 10;
++
++    enum class PortFeature : uint8_t
++    {
++        PhotoModeToggle,     // tecla_modo_foto (F8, F5, P) and R3 alone: on, and off again
++        PhotoModePauseEntry, // the pause menu's PHOTO MODE (served once the pause has closed)
++        PhotoModeControls,   // the free camera: keys, sticks, circle's photo, START leaves, TAB, V, the d-pad
++        HelpBarToggle,       // L3 alone: the help bar of the photo mode and of the replay
++        ReplayScrub,         // J, L, K and L2, R2, SELECT: rewind, fast-forward and stop the replay
++        HudKey,              // tecla_hud (H, F7, F6): the next HUD mode
++        PhotoKey,            // tecla_foto (F12, F9, F8): a photo of the screen
++        WindowKeys,          // F11 full screen, F10 the next aspect
++        PcControlsCapture,   // PC CONTROLS: X on a row waits for the button to assign
++        ControlsRemap,       // the buttons of PC CONTROLS (CAMERA too) reach the game's actions
++    };
++    constexpr int kPortFeatureCount = 10;
++
++    namespace port_context_detail
++    {
++        constexpr uint16_t bit(PortContext context)
++        {
++            return static_cast<uint16_t>(1u << static_cast<unsigned>(context));
++        }
++        constexpr uint16_t kAll = static_cast<uint16_t>((1u << kPortContextCount) - 1u);
++    }
++
++    // Where each feature may act (a bit per PortContext); everywhere else it does nothing and its buttons and keys
++    // reach the game as before.
++    constexpr uint16_t kPortFeatureContexts[kPortFeatureCount] = {
++        // PhotoModeToggle: in a race, its results and the replay (and to leave); not in any pause menu nor menu.
++        static_cast<uint16_t>(port_context_detail::bit(PortContext::Driving) |
++                              port_context_detail::bit(PortContext::Results) |
++                              port_context_detail::bit(PortContext::Replay) |
++                              port_context_detail::bit(PortContext::PhotoMode)),
++        // PhotoModePauseEntry: only from the game's pause menus.
++        static_cast<uint16_t>(port_context_detail::bit(PortContext::RacePaused) |
++                              port_context_detail::bit(PortContext::ReplayPaused)),
++        // PhotoModeControls: only in the photo mode.
++        port_context_detail::bit(PortContext::PhotoMode),
++        // HelpBarToggle: the photo mode and the replay.
++        static_cast<uint16_t>(port_context_detail::bit(PortContext::Replay) |
++                              port_context_detail::bit(PortContext::PhotoMode)),
++        // ReplayScrub: the replay only (not under its pause menu nor the photo mode).
++        port_context_detail::bit(PortContext::Replay),
++        // HudKey: anywhere but the photo mode (it hides the HUD itself) and the PC window.
++        static_cast<uint16_t>(port_context_detail::kAll & ~port_context_detail::bit(PortContext::PhotoMode) &
++                              ~port_context_detail::bit(PortContext::PcMenu)),
++        // PhotoKey: anywhere but the PC window.
++        static_cast<uint16_t>(port_context_detail::kAll & ~port_context_detail::bit(PortContext::PcMenu)),
++        // WindowKeys: anywhere but the PC window.
++        static_cast<uint16_t>(port_context_detail::kAll & ~port_context_detail::bit(PortContext::PcMenu)),
++        // PcControlsCapture: the game's menus where PC CONTROLS is (main options, the garage, the pause menus).
++        static_cast<uint16_t>(port_context_detail::bit(PortContext::FrontEnd) |
++                              port_context_detail::bit(PortContext::Garage) |
++                              port_context_detail::bit(PortContext::RacePaused) |
++                              port_context_detail::bit(PortContext::ReplayPaused)),
++        // ControlsRemap: driving only (src/f1_overrides.cpp's controles::activa narrows it to the car on track).
++        port_context_detail::bit(PortContext::Driving),
++    };
++
++    inline bool portFeatureAllowed(PortFeature feature, PortContext context)
++    {
++        const unsigned f = static_cast<unsigned>(feature), c = static_cast<unsigned>(context);
++        if (f >= static_cast<unsigned>(kPortFeatureCount) || c >= static_cast<unsigned>(kPortContextCount))
++            return false;
++        return (kPortFeatureContexts[f] & (1u << c)) != 0u;
++    }
++
++    // What the game's thread reads (as src/f1_overrides.cpp's controles::Conduccion): game, *0x3FE3EC points to a game;
++    // server, its + 0x20 (pause.server_state(): 4 running, 3 paused, 0 and 6 outside); replay, its + 0x24; car and
++    // notice, the player's HUD + 0x20 (4 on track, 3 on the grid, 6 pits, 7 garage, 1 retired or disqualified) and
++    // + 0x44 (the notice queued; func_1F8590's types); loading, a loading screen drew lately (func_148CE0).
++    struct GameSample
++    {
++        bool game = false;
++        uint32_t server = 0u;
++        uint32_t replay = 0u;
++        uint32_t car = 0u;
++        uint32_t notice = 0u;
++        bool loading = false;
++    };
++
++    // The notices of the race's end that wait for a press: 1 classification (CONTINUE), 12 OVL_COM_WFRC "Waiting for
++    // race completion", 14 OVL_COM_RET, 15 OVL_COM_DISQ, 21 the end's (17, the start's, is still the race).
++    inline bool raceOverNotice(uint32_t type)
++    {
++        return type == 1u || type == 12u || type == 14u || type == 15u || type == 21u;
++    }
++
++    inline PortContext classifyGame(const GameSample &sample)
++    {
++        if (sample.game && sample.server == 3u)
++            return sample.replay != 0u ? PortContext::ReplayPaused : PortContext::RacePaused;
++        if (sample.game && sample.server == 4u)
++        {
++            if (sample.replay != 0u)
++                return PortContext::Replay;
++            if (sample.car == 7u)
++                return PortContext::Garage;
++            if (sample.car == 1u || raceOverNotice(sample.notice))
++                return PortContext::Results;
++            return PortContext::Driving;
++        }
++        return sample.loading ? PortContext::Loading : PortContext::FrontEnd;
++    }
++
++    // The game's context as last told; Loading once it has not told for kGameContextStale seconds (the game does not
++    // read the pad on loading screens nor videos) or never.
++    constexpr double kGameContextStale = 0.5;
++    inline PortContext freshGameContext(PortContext told, double toldAt, double now)
++    {
++        if (toldAt < 0.0 || now - toldAt > kGameContextStale)
++            return PortContext::Loading;
++        return told;
++    }
++
++    // The context the triggers see: the PC window over everything, then the photo mode, then the game's.
++    inline PortContext portContext(PortContext game, bool photoMode, bool pcMenu)
++    {
++        if (pcMenu)
++            return PortContext::PcMenu;
++        if (photoMode)
++            return PortContext::PhotoMode;
++        return game;
++    }
++
++    inline const char *portContextName(PortContext context)
++    {
++        switch (context)
++        {
++        case PortContext::FrontEnd:
++            return "menus";
++        case PortContext::Loading:
++            return "carga";
++        case PortContext::Garage:
++            return "garaje";
++        case PortContext::Driving:
++            return "carrera";
++        case PortContext::Results:
++            return "resultados";
++        case PortContext::RacePaused:
++            return "pausa";
++        case PortContext::Replay:
++            return "repeticion";
++        case PortContext::ReplayPaused:
++            return "pausa-repeticion";
++        case PortContext::PhotoMode:
++            return "modo-foto";
++        case PortContext::PcMenu:
++            return "ventana-pc";
++        }
++        return "?";
++    }
++}
++// PS2X-CONTEXTOS-PURO-FIN
++
++namespace ps2x
++{
++    // The shared state (ps2_runtime.cpp; any thread). The game's thread: publishGameContext on each pad read (port 0).
++    // The triggers: portAllows(feature), with the context of now (the PC window and the photo mode included).
++    void publishGameContext(PortContext context);
++    PortContext gameContext();
++    PortContext portContextNow();
++    bool portAllows(PortFeature feature);
++}
+diff --git a/ps2xRuntime/src/lib/ps2_runtime.cpp b/ps2xRuntime/src/lib/ps2_runtime.cpp
+index 5d2c632..b167cd0 100644
+--- a/ps2xRuntime/src/lib/ps2_runtime.cpp
++++ b/ps2xRuntime/src/lib/ps2_runtime.cpp
+@@ -24,6 +24,7 @@
+ #include "ps2_host_overlay.h"
+ #include "ps2_photo.h"
+ #include "ps2_photo_mode.h"
++#include "ps2_port_context.h"
+ #include "ps2_replay_scrub.h"
+ #include "ps2_netplay.h"
+ #include "ps2_vigilante.h"
+@@ -788,6 +789,42 @@ namespace
+ 
+ static void SetPhotoMessage(const std::string &message);
+ 
++// revision-usuario-24nov T1 (S6, S7): the guard of the port's own inputs (ps2_port_context.h). The game's thread tells
++// its context on each pad read; it counts as Loading once it has not told for kGameContextStale seconds.
++namespace
++{
++    std::atomic<int> g_gameContextTold{static_cast<int>(ps2x::PortContext::Loading)};
++    std::atomic<double> g_gameContextToldAt{-1.0};
++}
++
++namespace ps2x
++{
++    void publishGameContext(PortContext context)
++    {
++        const int before = g_gameContextTold.exchange(static_cast<int>(context), std::memory_order_relaxed);
++        g_gameContextToldAt.store(PhotoModeClock(), std::memory_order_relaxed);
++        if (before != static_cast<int>(context))
++            std::cout << "[contexto] " << portContextName(static_cast<PortContext>(before)) << " -> "
++                      << portContextName(context) << std::endl;
++    }
++
++    PortContext gameContext()
++    {
++        return freshGameContext(static_cast<PortContext>(g_gameContextTold.load(std::memory_order_relaxed)),
++                                g_gameContextToldAt.load(std::memory_order_relaxed), PhotoModeClock());
++    }
++
++    PortContext portContextNow()
++    {
++        return portContext(gameContext(), photoModeActive(), optionsMenuOpen());
++    }
++
++    bool portAllows(PortFeature feature)
++    {
++        return portFeatureAllowed(feature, portContextNow());
++    }
++}
++
+ // Aspecto T4: the help bars at the bottom of the picture (ps2_host_overlay.h): the photo mode's when it goes on, the
+ // replay's when it starts. Asked for by any thread, drawn by the window's (DrawHelpBar), with the pad's buttons or the
+ // keyboard's keys: the last used while the photo mode or the replay is on (the window's thread notes them).
+@@ -874,6 +911,14 @@ namespace ps2x
+ 
+     bool togglePhotoMode()
+     {
++        // revision-usuario-24nov S6: not from a pause menu nor the menus (the guard's table); to leave, always.
++        if (const PortContext context = portContextNow(); !portFeatureAllowed(PortFeature::PhotoModeToggle, context))
++        {
++            std::cout << "[modo-foto] no se puede en " << portContextName(context) << std::endl;
++            if (context == PortContext::FrontEnd || context == PortContext::Loading || context == PortContext::Garage)
++                SetPhotoMessage(ps2x::photoModeNotice(ps2x::PhotoModeNotice::RaceOnly, ps2x::hostLanguage()));
++            return photoModeActive();
++        }
+         bool was = false, on = false;
+         {
+             std::lock_guard<std::mutex> lock(g_photoModeMutex);
+@@ -899,6 +944,12 @@ namespace ps2x
+ 
+     void requestPhotoModeFromMenu()
+     {
++        if (const PortContext context = portContextNow(); !portFeatureAllowed(PortFeature::PhotoModePauseEntry, context))
++        {
++            std::cout << "[modo-foto] pedido de la pausa fuera de la pausa (" << portContextName(context) << "): nada"
++                      << std::endl;
++            return;
++        }
+         {
+             std::lock_guard<std::mutex> lock(g_photoModeMutex);
+             g_photoModeRequest.request(PhotoModeClock());
+@@ -939,6 +990,8 @@ namespace ps2x
+ 
+     bool photoModeReady()
+     {
++        if (!portAllows(PortFeature::PhotoModeToggle)) // revision-usuario-24nov S6: R3 is the game's there
++            return false;
+         std::lock_guard<std::mutex> lock(g_photoModeMutex);
+         return g_photoModeSwitch.ready(PhotoModeClock());
+     }
+@@ -1013,7 +1066,10 @@ static void UpdateStickButtons(bool optionsMenuOpen)
+         std::cout << "[modo-foto] R3" << std::endl;
+         ps2x::togglePhotoMode();
+     }
+-    if (l3Click && (ps2x::photoModeActive() || ps2x::replayScrubActive()))
++    else if (r3Click)
++        std::cout << "[modo-foto] R3 sin efecto en " << ps2x::portContextName(ps2x::portContextNow()) << std::endl;
++    if (l3Click && ps2x::portAllows(ps2x::PortFeature::HelpBarToggle) &&
++        (ps2x::photoModeActive() || ps2x::replayScrubActive()))
+     {
+         NoteHelpInput(false, true);
+         g_helpBarToggle = true;
+@@ -1054,7 +1110,7 @@ static void UpdatePhotoMode(bool optionsMenuOpen)
+     }
+     ps2x::PhotoModeKeys keys;
+     ps2x::PhotoModePad pad;
+-    if (!optionsMenuOpen)
++    if (!optionsMenuOpen && ps2x::portAllows(ps2x::PortFeature::PhotoModeControls))
+     {
+         keys.forward = IsKeyDown(KEY_W);
+         keys.back = IsKeyDown(KEY_S);
+@@ -1189,7 +1245,8 @@ static void UpdateReplayScrub(bool optionsMenuOpen)
+     static int s_shownSpeed = 1;
+     static int32_t s_shownTarget = -1;
+     static bool s_wasActive = false;
+-    const bool active = ps2x::replayScrubActive() && !ps2x::photoModeActive();
++    // revision-usuario-24nov T1: only in the replay itself (not under its pause menu, the photo mode nor the PC window).
++    const bool active = ps2x::replayScrubActive() && ps2x::portAllows(ps2x::PortFeature::ReplayScrub);
+     if (!active)
+     {
+         if (s_wasActive)
+@@ -4285,7 +4342,9 @@ void PS2Runtime::run()
+                                                : PresentAspect::Pixel;
+             m_presentAspectInUse.store(request);
+         }
+-        if (!optionsMenuOpen && IsKeyPressed(KEY_F11))
++        // revision-usuario-24nov T1: F10, F11 and the photo key through the guard (only the PC window stops them).
++        const bool windowKeys = ps2x::portAllows(ps2x::PortFeature::WindowKeys);
++        if (!optionsMenuOpen && windowKeys && IsKeyPressed(KEY_F11))
+         {
+             if (m_displayPresenter)
+             {
+@@ -4302,7 +4361,7 @@ void PS2Runtime::run()
+             if (gameWidescreen >= 0)
+                 presentAspect = gameWidescreen != 0 ? PresentAspect::Wide16x9 : PresentAspect::Tv4x3;
+         }
+-        if (!optionsMenuOpen && IsKeyPressed(KEY_F10))
++        if (!optionsMenuOpen && windowKeys && IsKeyPressed(KEY_F10))
+         {
+             aspectChosenByUser = true;
+             presentAspect = presentAspect == PresentAspect::Tv4x3      ? PresentAspect::Wide16x9
+@@ -4312,7 +4371,8 @@ void PS2Runtime::run()
+         }
+         // Fase 5 (T8): the photo key (tecla_foto), not while the options menu is open.
+         if (const int photoKey = PhotoKeyCode(ps2x::photoKeyOption());
+-            !optionsMenuOpen && photoKey != KEY_NULL && IsKeyPressed(photoKey))
++            !optionsMenuOpen && ps2x::portAllows(ps2x::PortFeature::PhotoKey) && photoKey != KEY_NULL &&
++            IsKeyPressed(photoKey))
+             ps2x::requestPhoto();
+         UpdateStickButtons(optionsMenuOpen);
+         UpdatePhotoMode(optionsMenuOpen);
+diff --git a/ps2xTest/src/ps2_options_menu_tests.cpp b/ps2xTest/src/ps2_options_menu_tests.cpp
+index 471a03b..7db8d8c 100644
+--- a/ps2xTest/src/ps2_options_menu_tests.cpp
++++ b/ps2xTest/src/ps2_options_menu_tests.cpp
+@@ -2531,8 +2531,13 @@ void register_ps2_options_menu_tests()
+             const std::string source = readText(PS2X_TEST_SOURCE_DIR "/../ps2xRuntime/src/lib/ps2_pad.cpp");
+             t.IsFalse(source.empty(), "ps2_pad.cpp read");
+             t.IsFalse(contains(source, "maskMenuCombo"), "ps2_pad.cpp no longer hides L3+R3");
+-            t.IsTrue(contains(source, "ps2x::hidePhotoModeStickButtons(pressed, ps2x::photoModeReady(), replay)"),
++            t.IsTrue(contains(source, "ps2x::hidePhotoModeStickButtons(pressed, ps2x::photoModeReady(), helpBar)"),
+                      "the pad's buttons go straight to the photo mode's filter");
++            // revision-usuario-24nov T1: L3 and L2, R2, SELECT are hidden only where the context guard lets them act.
++            t.IsTrue(contains(source, "replay && ps2x::portAllows(ps2x::PortFeature::HelpBarToggle)"),
++                     "L3 hidden only where the guard lets it show the help bar");
++            t.IsTrue(contains(source, "if (replay && ps2x::portAllows(ps2x::PortFeature::ReplayScrub))"),
++                     "L2, R2 and SELECT hidden only where the guard lets them rewind");
+         });
+ 
+         tc.Run("the guest gets no input while the menu is open, nor until everything is released", [](TestCase &t)

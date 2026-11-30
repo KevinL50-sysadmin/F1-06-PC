@@ -17,7 +17,8 @@ from pathlib import Path
 RAIZ = Path(__file__).resolve().parent.parent
 OPCIONES_CPP = RAIZ / "third_party/PS2Recomp/ps2xRuntime/src/lib/ps2_options.cpp"
 EXE = "F1-06.exe"
-CLAVES_BOTON = {"boton_acelerar", "boton_frenar", "boton_subir_marcha", "boton_bajar_marcha", "boton_mirar_atras"}
+CLAVES_BOTON = {"boton_acelerar", "boton_frenar", "boton_subir_marcha", "boton_bajar_marcha", "boton_mirar_atras",
+                "boton_camara"}
 PREPARE_ARGS = ["--extraer-iso", "{game}"]
 DONE = ["{install}/data/F1-06-disco.txt"]
 
@@ -94,8 +95,8 @@ def comprobar_ajustes(datos):
         for clave in ajuste.get("when", {}):
             if clave not in specs:
                 fallo(f"settings {nombre}: when con la clave desconocida {clave}")
-        # Driving buttons: the launcher writes each key on its own, so a choice that sets them must set all five
-        # with no button used twice (the game would reset all of them to the original buttons).
+        # Driving buttons: the launcher writes each key on its own, so a choice that sets them must set all six
+        # (controles-en-pausa: the camera too) with no button used twice (the game would reset all of them to the original buttons).
         for elegido in ajuste.get("choices", []):
             botones = {c: v for c, v in elegido.get("set", {}).items() if c in CLAVES_BOTON}
             if botones and (set(botones) != CLAVES_BOTON or len(set(botones.values())) != len(botones)):

@@ -25,11 +25,23 @@
 #include "../lib/ps2_lgdev.h"      // desde ps2xRuntime/src/runner, donde se compila
 #include "../lib/ps2_pad_players.h" // desde ps2xRuntime/src/runner, donde se compila
 #include "../lib/ps2_photo_mode.h" // desde ps2xRuntime/src/runner, donde se compila
+#include "../lib/ps2_port_context.h" // desde ps2xRuntime/src/runner, donde se compila
 #include "../lib/ps2_race_laps.h" // desde ps2xRuntime/src/runner, donde se compila
 #include "../lib/ps2_replay_scrub.h" // desde ps2xRuntime/src/runner, donde se compila
 #include "raylib.h"
 #include "runtime/ee_scheduler.h"
 #include "runtime/ps2_ab.h"
+#include "runtime/ps2_intc_queue.h" // parche 0243: el VIF1/VU1/GIF asincrono (A/B)
+// Sonda P0 (rendimiento-multinucleo T2): la cabecera vive en src\ (compilar-runner solo copia los .cpp); desde
+// ps2xRuntime/src/runner, donde se compila, son cinco niveles hasta la raiz del proyecto.
+#include "../../../../../src/f1_sonda_p0.h"
+// Sonda del solape (rendimiento-multinucleo T6, paso 1), igual que la P0.
+#include "../../../../../src/f1_sonda_solape.h"
+// VBLANK elastico (0106) y su arreglo (rendimiento-multinucleo T7), igual que las sondas.
+#include "../../../../../src/f1_vblank_elastico.h"
+// Parche 0244: si PS2Runtime::Load*/Store* llevan el gancho de la sonda de accesos (PS2X_DEVICE_ACCESS_PROBE=ON al
+// compilar; por defecto no, y la sonda del solape solo ve syscalls e interrupciones). Definido en ps2_runtime.cpp.
+extern const bool g_ps2DeviceAccessProbeLoadsStores;
 
 #include <algorithm>
 #include <array>
@@ -73,6 +85,7 @@ uint64_t f1Tsc();
 // kernel32 (1.4 T2): ciclos del hilo actual, sin <windows.h> (choca con raylib.h).
 extern "C" __declspec(dllimport) int __stdcall QueryThreadCycleTime(void *hilo, unsigned long long *ciclos);
 extern "C" __declspec(dllimport) void *__stdcall GetCurrentThread();
+extern "C" __declspec(dllimport) unsigned long __stdcall GetCurrentThreadId(); // sonda del solape (T6)
 static uint64_t f1CiclosHilo()
 {
     unsigned long long ciclos = 0;
@@ -825,6 +838,9 @@ namespace
     PS2Runtime::RecompiledFunction g_finFotogramaOriginal = nullptr;
     PS2Runtime::RecompiledFunction g_esperaVblankOriginal = nullptr;
     std::atomic<uint64_t> g_finesFotograma{0u}, g_esperasVblank{0u};
+    // rendimiento-multinucleo T7: fotogramas que acaban en el mismo VBLANK que el anterior (por encima de 50/s; hilo del
+    // EE). Columna rapidos/s de [f1-06:vif1fps].
+    f1vblank::Rapidos g_rapidos;
     // Para la linea "[salida] partida:" (fallos-con-log T3d): ultimo circuito elegido en RACE OPTIONS y peor
     // paquetes VIF1/s (fotogramas/s) de las ventanas de 10 s de [f1-06:vif1fps] con la carrera en pantalla (las cargas no
     // cuentan). g_finesFotograma solo avanza en carrera: no vale para la media de la partida (T4 D2).
@@ -968,6 +984,20 @@ namespace
         return p;
     }
 
+    // rendimiento-multinucleo T8: the option multinucleo (GRAFICOS PC row PROCESADOR MULTINUCLEO, PS2X_VIF1_ASINC, 1 by
+    // default). The runtime creates the worker at start only with 1; with it, the row is read every frame, so turning it
+    // off (or on again) counts from the next frame of the race, as leaving a race does.
+    bool multinucleoActivo()
+    {
+#if defined(PS2X_ENABLE_DEBUG_UI)
+        float valor = 0.0f;
+        if (PS2OptionsMenu::gameOptionNumber("multinucleo", valor))
+            return std::lround(valor) != 0;
+#endif
+        const char *variable = std::getenv("PS2X_VIF1_ASINC");
+        return variable != nullptr && variable[0] == '1';
+    }
+
     void trazarFinFotograma(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
         static ParonPrueba s_paron = leerParonPrueba("ee");
@@ -983,6 +1013,11 @@ namespace
             g_vigiaRdram = rdram;
         }
         g_finesFotograma.fetch_add(1u, std::memory_order_relaxed);
+        g_rapidos.fin(leer32(rdram, kContadorVblank)); // rendimiento-multinucleo T7
+        // Parche 0243 (rendimiento-multinucleo T6; por defecto desde T8, opcion multinucleo o PS2X_VIF1_ASINC=1): el
+        // trabajador VIF1/VU1/GIF solo con una carrera en pantalla (carrera, pausa, modo foto, repeticion) y la fila de
+        // GRAFICOS PC en SI.
+        ps2SetVif1AsyncAllowed(ps2x::raceOnScreen() && multinucleoActivo());
         g_finFotogramaOriginal(rdram, ctx, runtime);
     }
 
@@ -1571,27 +1606,286 @@ namespace
     constexpr uint32_t kWaitSema = 0x001078A0u;
     constexpr uint32_t kSemaforoVblank = 0x004B11ECu;
     PS2Runtime::RecompiledFunction g_waitSemaOriginal = nullptr;
-    uint32_t g_vblankAlDespertar = 0u; // contador de VBLANK del juego (0x404FF4) cuando volvio de la ultima espera
-    std::atomic<uint64_t> g_esperasSaltadas{0u};
+    // La regla, en src/f1_vblank_elastico.h (scripts/prueba_vblank_elastico.cpp): alDespertar es el contador de VBLANK
+    // del juego (0x404FF4) cuando volvio de la ultima espera.
+    f1vblank::Elastico g_elastico;
 
     void trazarWaitSema(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
         const uint32_t semaforo = GPR_U32(ctx, 4);
-        if (ctx->pc == kWaitSema && semaforo == leer32(rdram, kSemaforoVblank) && semaforo != 0u)
+        if (ctx->pc == kWaitSema && semaforo == leer32(rdram, kSemaforoVblank) && semaforo != 0u &&
+            g_elastico.saltar(leer32(rdram, kContadorVblank)))
         {
-            const uint32_t contador = leer32(rdram, kContadorVblank);
-            if (contador != g_vblankAlDespertar)
-            {
-                // Ya ha pasado un VBLANK en este fotograma: sigue sin esperar (WaitSema devuelve el semaforo).
-                g_vblankAlDespertar = contador;
-                g_esperasSaltadas.fetch_add(1u, std::memory_order_relaxed);
-                SET_GPR_S32(ctx, 2, static_cast<int32_t>(semaforo));
-                ctx->pc = GPR_U32(ctx, 31);
-                return;
-            }
-            g_vblankAlDespertar = contador + 1u; // despertara con el VBLANK siguiente
+            // Ya ha pasado un VBLANK en este fotograma: sigue sin esperar (WaitSema devuelve el semaforo).
+            SET_GPR_S32(ctx, 2, static_cast<int32_t>(semaforo));
+            ctx->pc = GPR_U32(ctx, 31);
+            return;
         }
         g_waitSemaOriginal(rdram, ctx, runtime);
+    }
+
+    // Parche 0243 (rendimiento-multinucleo T6): con el VIF1 asincrono la espera al fin de la lista (func_2D5390 en
+    // func_143BF8) dura lo que le queda a la VU1 y a menudo pasa un VBLANK en ella: el juego entonces no espera al VBLANK
+    // y llama a func_2D5560 (0x143c9c y 0x143d88). Ese camino no pasa por WaitSema y g_vblankAlDespertar se quedaba
+    // viejo, asi que el fotograma siguiente tambien se saltaba su espera (el VBLANK elastico lo creia tarde): mas de 50
+    // fotogramas por segundo (53-58 en el PC entero), el juego mas rapido. Aqui el juego "despierta" sin esperar en este
+    // VBLANK. rendimiento-multinucleo T7 (L16): el mismo fallo, de base (0106), en el modo por defecto con CPU lentas
+    // (la VU1 corre en el manejador del fin del GIF, dentro de la espera de la lista): desde T7 se anota siempre que el
+    // VBLANK elastico esta puesto; el modo A/B 192 lo deja como antes (solo con el trabajador).
+    constexpr uint32_t kSinEsperarVblank = 0x002D5560u;
+    PS2Runtime::RecompiledFunction g_sinEsperarVblankOriginal = nullptr;
+
+    void trazarSinEsperarVblank(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        if (ctx->pc == kSinEsperarVblank)
+            g_elastico.sinEsperar(leer32(rdram, kContadorVblank),
+                                  f1vblank::anotarSinEsperar(g_ps2AbMode.load(std::memory_order_relaxed),
+                                                             runtime->memory().asyncNow()));
+        g_sinEsperarVblankOriginal(rdram, ctx, runtime);
+    }
+
+    // Sonda P0 (odd/tasks/rendimiento-multinucleo.md T2; solo diagnostico, f1_sonda_p0.h): con F1_SONDA_P0=1, por
+    // fotograma de carrera, CPU del hilo del EE entre la vuelta de func_2D53C8 (lanza la lista de dibujo) y la siguiente
+    // entrada a func_2D52F8 (espera al fin del VIF1) y desde que ra; VU1 (g_ps2Vu1HostNs) y ciclos dentro de las
+    // funciones del juego que tocan registros del DMA/VIF1/GIF (las del codigo traducido con MMIO de los canales 1 y 2 y
+    // de D_STAT, mas iEnableDmac/iDisableDmac); paradas 0x9000 del VIF1 por paquete. Linea [f1-06:sonda-p0] cada 10 s.
+    // Sin la variable no se instala ningun chivato nuevo y los de siempre solo miran g_sondaActiva. Con F1_AB, en las
+    // ventanas del modo 188 la sonda no mide (para ver lo que cuesta la propia sonda). No cambia nada del juego: solo
+    // lee contadores del host y, en la interrupcion del VIF1, VIF1_MARK (como ya hace anotarVif1).
+    bool g_sondaActiva = false;
+    constexpr int kSondaModoApagada = 188;
+    f1sonda::Sonda g_sonda;
+    uint64_t g_sondaDispCiclos = 0, g_sondaDispVu1Ns = 0, g_sondaDispDesdeCiclos = 0, g_sondaDispDesdeVu1Ns = 0;
+    int g_sondaProfDisp = 0;
+    bool g_sondaMidiendo = false;
+    const char *const kSondaNombres[f1sonda::Sonda::kFunciones] = {
+        "2D55E8", "2CB0B8", "2CAFD0", "10B198", "10B1B8", "2E82A0", "37EFE8", "36F7A0", "29B4F8", "2EC598", "2EC450",
+        "2CAF88"};
+
+    // Si la sonda mide ahora; al volver a medir (tras una ventana del modo 188) olvida el fotograma a medias.
+    bool sondaMide()
+    {
+        const bool mide = g_sondaActiva && g_ps2AbMode.load(std::memory_order_relaxed) != kSondaModoApagada;
+        if (mide && !g_sondaMidiendo)
+            g_sonda.descartar();
+        g_sondaMidiendo = mide;
+        return mide;
+    }
+
+    f1sonda::Marca sondaMarca()
+    {
+        f1sonda::Marca m;
+        m.ciclos = f1CiclosHilo();
+        m.tsc = f1Tsc();
+        m.vu1Ns = g_ps2Vu1HostNs.load(std::memory_order_relaxed);
+        m.dispCiclos = g_sondaDispCiclos;
+        m.dispVu1Ns = g_sondaDispVu1Ns;
+        if (g_sondaProfDisp > 0)
+        {
+            m.dispCiclos += m.ciclos - g_sondaDispDesdeCiclos;
+            m.dispVu1Ns += m.vu1Ns - g_sondaDispDesdeVu1Ns;
+        }
+        return m;
+    }
+
+    // Dentro de una funcion de dispositivo (solo cuenta la mas externa). El destructor corre tambien si el planificador
+    // deshace la pila (EeDispatcherTransfer).
+    struct SondaDisp
+    {
+        bool activo;
+        explicit SondaDisp(int funcion) : activo(sondaMide())
+        {
+            if (!activo)
+                return;
+            g_sonda.dispositivo(funcion);
+            if (g_sondaProfDisp++ == 0)
+            {
+                g_sondaDispDesdeCiclos = f1CiclosHilo();
+                g_sondaDispDesdeVu1Ns = g_ps2Vu1HostNs.load(std::memory_order_relaxed);
+            }
+        }
+        ~SondaDisp()
+        {
+            if (!activo || g_sondaProfDisp <= 0)
+                return;
+            if (--g_sondaProfDisp == 0)
+            {
+                g_sondaDispCiclos += f1CiclosHilo() - g_sondaDispDesdeCiclos;
+                g_sondaDispVu1Ns += g_ps2Vu1HostNs.load(std::memory_order_relaxed) - g_sondaDispDesdeVu1Ns;
+            }
+        }
+        SondaDisp(const SondaDisp &) = delete;
+        SondaDisp &operator=(const SondaDisp &) = delete;
+    };
+
+    template <int N>
+    struct SondaFuncion
+    {
+        static inline PS2Runtime::RecompiledFunction original = nullptr;
+        static void chivato(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+        {
+            SondaDisp disp(N);
+            original(rdram, ctx, runtime);
+        }
+    };
+
+    // Cada 10 s (en la entrada a func_2D53C8): ciclos del hilo por ms de CPU (GetThreadTimes) y tics del TSC por ms.
+    void sondaInforme()
+    {
+        static double s_desde = segundosDesdeArranque();
+        static uint64_t s_cpu = f1CpuHilo(), s_ciclos = f1CiclosHilo(), s_tsc = f1Tsc();
+        const double ahora = segundosDesdeArranque();
+        if (ahora - s_desde < 10.0)
+            return;
+        const uint64_t cpu = f1CpuHilo(), ciclos = f1CiclosHilo(), tsc = f1Tsc();
+        f1sonda::Unidades u;
+        const double msCpu = 1e-4 * static_cast<double>(cpu - s_cpu);
+        u.ciclosPorMs = msCpu > 0.0 ? static_cast<double>(ciclos - s_ciclos) / msCpu : 1.0;
+        u.tscPorMs = static_cast<double>(tsc - s_tsc) / (1000.0 * (ahora - s_desde));
+        std::printf("[f1-06:sonda-p0] t=%.1f cpuEE=%.1f%% ciclosPorMs=%.0f %s\n", ahora,
+                    100.0 * msCpu / (1000.0 * (ahora - s_desde)), u.ciclosPorMs,
+                    g_sonda.informe(u, kSondaNombres).c_str());
+        std::fflush(stdout);
+        s_desde = ahora;
+        s_cpu = cpu;
+        s_ciclos = ciclos;
+        s_tsc = tsc;
+    }
+
+    constexpr uint32_t kLanzarLista = 0x002D53C8u;
+    PS2Runtime::RecompiledFunction g_lanzarListaOriginal = nullptr;
+
+    void trazarLanzarLista(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        const bool mide = sondaMide();
+        if (mide)
+        {
+            g_sonda.lanzarEntra(sondaMarca());
+            sondaInforme();
+        }
+        g_lanzarListaOriginal(rdram, ctx, runtime);
+        if (mide && sondaMide())
+            g_sonda.lanzarSale(sondaMarca());
+    }
+
+    void instalarSondaP0(PS2Runtime &runtime)
+    {
+        const char *valor = std::getenv("F1_SONDA_P0");
+        if (valor == nullptr || std::atoi(valor) == 0)
+            return;
+        g_sondaActiva = true;
+        instalarChivato(runtime, kLanzarLista, trazarLanzarLista, g_lanzarListaOriginal);
+        instalarChivato(runtime, 0x002E82A0u, SondaFuncion<5>::chivato, SondaFuncion<5>::original);
+        instalarChivato(runtime, 0x0037EFE8u, SondaFuncion<6>::chivato, SondaFuncion<6>::original);
+        instalarChivato(runtime, 0x0036F7A0u, SondaFuncion<7>::chivato, SondaFuncion<7>::original);
+        instalarChivato(runtime, 0x0029B4F8u, SondaFuncion<8>::chivato, SondaFuncion<8>::original);
+        instalarChivato(runtime, 0x002EC598u, SondaFuncion<9>::chivato, SondaFuncion<9>::original);
+        instalarChivato(runtime, 0x002EC450u, SondaFuncion<10>::chivato, SondaFuncion<10>::original);
+        instalarChivato(runtime, 0x002CAF88u, SondaFuncion<11>::chivato, SondaFuncion<11>::original);
+        std::cout << "[f1-06:sonda-p0] activa (lanzar=" << (g_lanzarListaOriginal ? "si" : "NO") << ", modo A/B sin sonda = "
+                  << kSondaModoApagada << ")" << std::endl;
+    }
+
+    // Sonda del solape (odd/tasks/rendimiento-multinucleo.md T6 paso 1; solo diagnostico, f1_sonda_solape.h): con
+    // F1_SONDA_SOLAPE=1, por fotograma, los accesos del EE a dispositivos fuera de los manejadores entre el lanzamiento
+    // del DMA del VIF1 (D1_CHCR con STR) y la entrada a func_2D5390 desde 0x143c70, con su tiempo de EE desde el
+    // lanzamiento y si con el diseno A sincronizarian, irian a la cola del trabajador o no le tocan; llamadas a
+    // func_29B4F8. Usa los ganchos del parche 0242 (ps2_runtime.h): sin la variable no se pone ninguno y
+    // el runtime no llama a nada. Linea [f1-06:sonda-solape] cada 10 s. No cambia nada del juego.
+    f1solape::Sonda g_solape;
+    std::atomic<uint32_t> g_solapeHiloEe{0u}; // GetCurrentThreadId del EE (lo pone el primer chivato del EE)
+    PS2Runtime::RecompiledFunction g_solapeEsperaOriginal = nullptr;
+    PS2Runtime::RecompiledFunction g_solape29B4F8Original = nullptr;
+    constexpr uint32_t kSolapeEspera = 0x002D5390u;
+    constexpr uint32_t kSolapeRaEsperaReal = 0x00143C78u; // jal func_2D5390 en 0x143c70
+
+    bool solapeEnHiloEe()
+    {
+        const uint32_t hilo = g_solapeHiloEe.load(std::memory_order_relaxed);
+        return hilo != 0u && hilo == static_cast<uint32_t>(GetCurrentThreadId());
+    }
+
+    void solapeAcceso(Ps2ProbeKind tipo, uint32_t direccion, uint32_t, uint64_t valor, bool despues)
+    {
+        if (!solapeEnHiloEe())
+            return;
+        const uint64_t tsc = f1Tsc();
+        if (tipo == Ps2ProbeKind::Syscall)
+        {
+            if (despues)
+                g_solape.syscallFin(tsc);
+            else
+                g_solape.syscall(direccion, tsc);
+            return;
+        }
+        if (despues)
+        {
+            g_solape.accesoFin(tsc);
+            return;
+        }
+        const bool escritura = tipo == Ps2ProbeKind::Store;
+        const uint32_t v = static_cast<uint32_t>(valor);
+        if (!g_solape.enManejador() && f1solape::Sonda::esLanzamiento(direccion, escritura, v))
+            g_solape.abrir(tsc, g_ps2Vu1HostNs.load(std::memory_order_relaxed));
+        g_solape.acceso(direccion, escritura, v, tsc);
+    }
+
+    void solapeManejador(bool entra)
+    {
+        if (solapeEnHiloEe())
+            g_solape.manejador(entra, f1Tsc());
+    }
+
+    void solapeInforme()
+    {
+        static double s_desde = segundosDesdeArranque();
+        static uint64_t s_tsc = f1Tsc();
+        const double ahora = segundosDesdeArranque();
+        if (ahora - s_desde < 10.0)
+            return;
+        const uint64_t tsc = f1Tsc();
+        const double ticsPorMs = static_cast<double>(tsc - s_tsc) / (1000.0 * (ahora - s_desde));
+        std::printf("[f1-06:sonda-solape] t=%.1f %s\n", ahora, g_solape.informe(ticsPorMs).c_str());
+        std::fflush(stdout);
+        s_desde = ahora;
+        s_tsc = tsc;
+    }
+
+    void trazarSolapeEspera(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        g_solapeHiloEe.store(static_cast<uint32_t>(GetCurrentThreadId()), std::memory_order_relaxed);
+        if (GPR_U32(ctx, 31) == kSolapeRaEsperaReal)
+        {
+            g_solape.cierre(f1Tsc(), g_ps2Vu1HostNs.load(std::memory_order_relaxed));
+            solapeInforme();
+        }
+        g_solapeEsperaOriginal(rdram, ctx, runtime);
+    }
+
+    void trazarSolape29B4F8(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        if (solapeEnHiloEe())
+            g_solape.llamada29B4F8(f1Tsc());
+        g_solape29B4F8Original(rdram, ctx, runtime);
+    }
+
+    void instalarSondaSolape(PS2Runtime &runtime)
+    {
+        const char *valor = std::getenv("F1_SONDA_SOLAPE");
+        if (valor == nullptr || std::atoi(valor) == 0)
+            return;
+        instalarChivato(runtime, kSolapeEspera, trazarSolapeEspera, g_solapeEsperaOriginal);
+        instalarChivato(runtime, 0x0029B4F8u, trazarSolape29B4F8, g_solape29B4F8Original);
+        if (!g_solapeEsperaOriginal)
+        {
+            std::cout << "[f1-06:sonda-solape] NO: falta func_2D5390" << std::endl;
+            return;
+        }
+        g_ps2EeInterruptProbe = solapeManejador;
+        g_ps2DeviceAccessProbe = solapeAcceso;
+        std::cout << "[f1-06:sonda-solape] activa (29B4F8=" << (g_solape29B4F8Original ? "si" : "NO")
+                  << (g_ps2DeviceAccessProbeLoadsStores ? ")" : "; SIN cargas/guardados: compilar con PS2X_DEVICE_ACCESS_PROBE=ON)")
+                  << std::endl;
     }
 
     PS2Runtime::RecompiledFunction g_lanzarDmaVif1Original = nullptr;
@@ -1638,18 +1932,23 @@ namespace
         anotarVif1('G', GPR_U32(ctx, 4), leer32(rdram, 0x00404F68u), leer32(rdram, 0x00404F6Cu),
                    runtime->memory().read32(0x1000A000u), runtime->memory().read32(0x1000A030u),
                    runtime->memory().read32(0x1000E010u));
+        if (g_sondaActiva && sondaMide())
+            g_sonda.finGif();
+        SondaDisp disp(2);
         g_finDmaGifOriginal(rdram, ctx, runtime);
     }
 
     void trazarHabilitarDmacI(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
         anotarVif1('E', GPR_U32(ctx, 4), GPR_U32(ctx, 31));
+        SondaDisp disp(3);
         g_habilitarDmacIOriginal(rdram, ctx, runtime);
     }
 
     void trazarDeshabilitarDmacI(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
         anotarVif1('D', GPR_U32(ctx, 4), GPR_U32(ctx, 31));
+        SondaDisp disp(4);
         g_deshabilitarDmacIOriginal(rdram, ctx, runtime);
     }
 
@@ -1774,6 +2073,9 @@ namespace
             const double ahora = segundosDesdeArranque();
             if (ahora - ultimo >= (s_ventanaAb > 0.0 ? s_ventanaAb : 10.0))
             {
+                // rendimiento-multinucleo T3: el nucleo propio que eligio el EE al entrar en una ventana del modo 47
+                // (con el parche 0240, dentro de la afinidad del proceso); en su propia linea, tras la de la ventana.
+                int nucleoPropio = -1;
                 std::cout << "[f1-06:vif1fps] t=" << ahora << " paquetes/s=" << paquetes / (ahora - ultimo);
                 if (s_ventanaAb > 0.0)
                 {
@@ -1791,7 +2093,7 @@ namespace
                     if (s_nucleos && (nuevo == 7 || modo == 7))
                         f1NucleosDeRendimiento(nuevo != 7);
                     if (s_nucleos && (nuevo == 47 || modo == 47))
-                        ps2EeOwnCore(nuevo == 47 ? !s_propio : s_propio);
+                        nucleoPropio = ps2EeOwnCore(nuevo == 47 ? !s_propio : s_propio);
                 }
                 std::cout << " nucleosE=" << (100u * enNucleoE) / (paquetes != 0u ? paquetes : 1u) << "%";
                 {
@@ -1834,7 +2136,18 @@ namespace
                                   paquetes != 0u ? 1e-6 * static_cast<double>(d.ciclosHilo - s_antes.ciclosHilo) /
                                                        static_cast<double>(paquetes)
                                                  : 0.0);
+                    std::cout << texto;
+                    // rendimiento-multinucleo T7: fotogramas por segundo que acabaron en el mismo VBLANK que el
+                    // anterior (por encima de 50/s; en la PS2, 0) y esperas al VBLANK que se salto el elastico.
+                    static uint64_t s_rapidosAntes = 0u, s_saltadasAntes = 0u;
+                    std::snprintf(texto, sizeof(texto), " rapidos/s=%.2f saltadas/s=%.1f",
+                                  static_cast<double>(g_rapidos.cuenta - s_rapidosAntes) / segundos,
+                                  static_cast<double>(g_elastico.saltadas - s_saltadasAntes) / segundos);
+                    s_rapidosAntes = g_rapidos.cuenta;
+                    s_saltadasAntes = g_elastico.saltadas;
                     std::cout << texto << std::endl;
+                    if (nucleoPropio >= 0)
+                        std::cout << "[f1-06] nucleo propio del EE (A/B 47): " << nucleoPropio << std::endl;
                     if (s_ventanaAb <= 0.0 && ps2x::raceOnScreen())
                     {
                         const double fps = static_cast<double>(paquetes) / segundos;
@@ -1851,6 +2164,7 @@ namespace
                 ultimo = ahora;
             }
         }
+        SondaDisp disp(0);
         g_lanzarDmaVif1Original(rdram, ctx, runtime);
     }
 
@@ -1956,7 +2270,26 @@ namespace
         anotarVif1('I', GPR_U32(ctx, 4), runtime->memory().read32(0x10003C30u), leer32(rdram, kContadorVif1),
                    leer32(rdram, 0x00404F68u), leer32(rdram, 0x00404F6Cu), runtime->memory().read32(0x1000A000u),
                    runtime->memory().read32(0x1000A030u));
+        if (g_sondaActiva && sondaMide())
+            g_sonda.irq(runtime->memory().read32(0x10003C30u), sondaMarca());
+        SondaDisp disp(1);
+        // rendimiento-multinucleo T7 (pruebas del vigilante): PS2X_PRUEBA_PARON=irqvif1:<a_los_s>:1 pierde una vez,
+        // a partir de a_los_s segundos del arranque, la interrupcion del fin de una lista (MARK 0x1000): el manejador
+        // corre, pero el contador 0x404FE8 vuelve a su valor, como si la interrupcion no hubiera llegado. El EE se queda
+        // para siempre en la espera de func_2D52F8 con los VBLANK vivos: es el cuelgue que debe avisar el vigilante
+        // (latido "pantalla"). Sin la variable no hace nada.
+        static ParonPrueba s_perder = leerParonPrueba("irqvif1");
+        const bool perder = s_perder.activo && segundosDesdeArranque() >= s_perder.aLos &&
+                            (runtime->memory().read32(0x10003C30u) & 0xFFFFu) == 0x1000u;
+        const uint32_t contadorAntes = perder ? leer32(rdram, kContadorVif1) : 0u;
         g_irqVif1Original(rdram, ctx, runtime);
+        if (perder)
+        {
+            s_perder.activo = false;
+            std::memcpy(rdram + kContadorVif1, &contadorAntes, 4u);
+            std::cout << "[vigilante] prueba: interrupcion del fin de la lista VIF1 perdida a proposito (PS2X_PRUEBA_PARON)"
+                         " t=" << segundosDesdeArranque() << " contador=" << contadorAntes << std::endl;
+        }
     }
 
     void trazarEsperaVif1(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
@@ -1966,6 +2299,21 @@ namespace
             std::cout << "[f1-06] espera VIF1 contador=" << static_cast<int32_t>(leer32(rdram, kContadorVif1))
                       << std::endl;
         anotarVif1('W', leer32(rdram, kContadorVif1), leer32(rdram, 0x00404FF4u), GPR_U32(ctx, 31));
+        // Sonda P0: la salida va en un destructor para que corra tambien si el planificador deshace la pila.
+        struct SalidaSonda
+        {
+            bool mide;
+            ~SalidaSonda()
+            {
+                if (mide)
+                    g_sonda.esperaSale(sondaMarca());
+            }
+        } salida{g_sondaActiva && sondaMide()};
+        if (salida.mide)
+            g_sonda.esperaEntra(sondaMarca(), GPR_U32(ctx, 31));
+        // Parche 0243: con el VIF1 asincrono, el EE duerme hasta que el trabajador acaba lo que tiene en vez de girar
+        // en el bucle del juego (sin trabajador o sin nada pendiente no hace nada).
+        ps2DeviceSync("espera2D52F8");
         g_esperaVif1Original(rdram, ctx, runtime);
     }
 
@@ -2035,6 +2383,9 @@ namespace
     constexpr uint64_t kMuestrasSilencio = 4800u; // 100 ms a 48 kHz
     bool g_avanceRapido = false;
     bool g_pantallaCargaQuitada = false;
+    // revision-usuario-24nov T1: la ultima vez que la pantalla de carga dibujo (segundosDesdeArranque), para la guarda de
+    // contexto (ps2_port_context.h: classifyGame, campo loading). La escribe el hilo de la carga y la lee el del EE.
+    std::atomic<double> g_cargaVista{-1.0e9};
 
     bool cargasRapidas()
     {
@@ -2070,6 +2421,8 @@ namespace
         const uint32_t objeto = GPR_U32(ctx, 4);
         g_maquinaCargaOriginal(rdram, ctx, runtime);
         const uint32_t estado = leer32(rdram, objeto + 0xA4u);
+        if (estado < 5u)
+            g_cargaVista.store(segundosDesdeArranque(), std::memory_order_relaxed);
         fijarAvanceRapido(avanceRapidoEnCarga(estado), estado);
     }
 
@@ -2709,6 +3062,37 @@ namespace
             juego >= 0x00100000u && juego < 0x02000000u &&
             (leer32(rdram, juego + 0x568u) != 0u || leer32(rdram, juego + 0x24u) != 0u))
             return;
+        // rendimiento-multinucleo T7 (el "cuelgue" de la prueba de uso): esa marca no sale en todas las pausas; en las
+        // que no, el piloto seguia con la cruz (acelerar) pulsada con la carrera congelada, el menu elegia CONTINUE
+        // nada mas abrirse o, con la cruz ya pulsada, no veia la del guion y se quedaba en pausa para siempre (en los
+        // dos modos). Con la carrera en pausa el fin de fotograma de la carrera (func_143BF8) no corre: si no ha
+        // avanzado en 0,25 s (en carrera, incluso parada en la parrilla, avanza a cada fotograma) no toca el mando.
+        // Solo en las sesiones en las que ese fin de fotograma corre (la carrera rapida; en los entrenamientos del fin
+        // de semana no corre nunca y el piloto debe conducir): cada graph.outcome("game") empieza otra sesion.
+        {
+            static uint64_t s_fines = 0u;
+            static double s_desde = 0.0;
+            static bool s_avanza = false;
+            static uint32_t s_sesion = 0u;
+            const auto juego = g_ocurrenciasGuion.find("game");
+            if (const uint32_t sesion = juego != g_ocurrenciasGuion.end() ? juego->second : 0u; sesion != s_sesion)
+            {
+                s_sesion = sesion;
+                s_avanza = false;
+                s_fines = g_finesFotograma.load(std::memory_order_relaxed);
+                s_desde = ahora;
+            }
+            if (const uint64_t fines = g_finesFotograma.load(std::memory_order_relaxed); fines != s_fines)
+            {
+                s_fines = fines;
+                s_desde = ahora;
+                s_avanza = true;
+            }
+            else if (s_avanza && ahora - s_desde > 0.25)
+            {
+                return;
+            }
+        }
         EstadoPiloto &e = g_piloto;
         if (e.tabla == 0u)
         {
@@ -2942,15 +3326,17 @@ namespace
     // conduce, el boton del juego de cada accion (X, cuadrado, R2, L2, R1) recibe el estado del boton elegido: su bit
     // (byte 3, activo a 0) y su presion (bytes 8-19 del DualShock 2). Se calcula sobre una copia del informe (es una
     // permutacion, no se encadena). O y L1 (sin uso en carrera) pasan tal cual salvo que una accion los use: entonces
-    // se leen sueltos. El triangulo (la camara del juego, controles-en-carrera T3) pasa tal cual si no se usa; si una
-    // accion lo usa, el triangulo del juego recibe el boton fisico que esa accion deja libre (MIRAR ATRAS=triangulo:
-    // R1 fisico hace de camara). Con los botones del juego original el informe no cambia.
+    // se leen sueltos. CAMARA (controles-en-pausa S2) es la sexta accion, la del triangulo del juego; sin
+    // boton_camara (ajustes de antes), asentarCamara le da el boton que deja libre la accion que use el triangulo
+    // (S5, lo que hacia controles-en-carrera T3: MIRAR ATRAS=triangulo -> R1 fisico hace de camara). Con los botones
+    // del juego original el informe no cambia.
     // El bloque entre F1CONTROLES-PURO-INICIO y -FIN solo usa <cstdint>: la prueba lo extrae y lo compila aparte.
     // F1CONTROLES-PURO-INICIO
     namespace controles
     {
         constexpr int kBotones = 8;  // cruz cuadrado circulo l1 r1 l2 r2 triangulo (el valor del ajuste, 0-7)
-        constexpr int kAcciones = 5; // acelerar frenar subir_marcha bajar_marcha mirar_atras
+        constexpr int kAcciones = 6; // acelerar frenar subir_marcha bajar_marcha mirar_atras camara
+        constexpr int kConduccion = 5; // las de antes de la camara
         struct BotonPad
         {
             uint8_t bit;     // del byte 3, activo a 0
@@ -2958,8 +3344,9 @@ namespace
         };
         constexpr BotonPad kBoton[kBotones] = {{6u, 14u}, {7u, 15u}, {5u, 13u}, {2u, 16u},
                                                {3u, 18u}, {0u, 17u}, {1u, 19u}, {4u, 12u}};
-        constexpr int kBotonDelJuego[kAcciones] = {0, 1, 6, 5, 4}; // cruz cuadrado r2 l2 r1
-        constexpr int kTriangulo = 7; // la camara del juego: no se deja suelto
+        constexpr int kBotonDelJuego[kAcciones] = {0, 1, 6, 5, 4, 7}; // cruz cuadrado r2 l2 r1 triangulo
+        constexpr int kCamara = 5;
+        constexpr int kTriangulo = 7;
 
         inline bool eleccionValida(const int elegido[kAcciones])
         {
@@ -2982,20 +3369,20 @@ namespace
             return true;
         }
 
-        // El boton fisico que deja libre la accion que usa el boton b (que no es del juego): el del juego de esa accion,
-        // o, si otra accion lo usa, el de esa, y asi (la cadena acaba: la eleccion es valida y b no es del juego).
-        // -1 si ninguna accion usa b.
+        // Entre las 5 acciones de conduccion: el boton fisico que deja libre la que usa el boton b (que no es de
+        // ninguna de ellas en el juego): el del juego de esa accion, o, si otra lo usa, el de esa, y asi (la cadena
+        // acaba si las 5 son distintas). -1 si ninguna usa b.
         inline int libreDe(const int elegido[kAcciones], int b)
         {
             int accion = -1;
-            for (int a = 0; a < kAcciones; ++a)
+            for (int a = 0; a < kConduccion; ++a)
                 if (elegido[a] == b)
                     accion = a;
-            for (int paso = 0; accion >= 0 && paso < kAcciones; ++paso)
+            for (int paso = 0; accion >= 0 && paso < kConduccion; ++paso)
             {
                 const int libre = kBotonDelJuego[accion];
                 accion = -1;
-                for (int a = 0; a < kAcciones; ++a)
+                for (int a = 0; a < kConduccion; ++a)
                     if (elegido[a] == libre)
                         accion = a;
                 if (accion < 0)
@@ -3004,8 +3391,30 @@ namespace
             return -1;
         }
 
+        // S5: si CAMARA comparte boton con una de las 5 de conduccion (y esas son validas y distintas), pasa al
+        // triangulo si esta libre o, si no, al boton que deja libre la accion que lo usa. Si no, no cambia nada.
+        inline void asentarCamara(int elegido[kAcciones])
+        {
+            for (int a = 0; a < kConduccion; ++a)
+            {
+                if (elegido[a] < 0 || elegido[a] >= kBotones)
+                    return;
+                for (int b = 0; b < a; ++b)
+                    if (elegido[b] == elegido[a])
+                        return;
+            }
+            bool choca = false;
+            for (int a = 0; a < kConduccion; ++a)
+                choca = choca || elegido[a] == elegido[kCamara];
+            if (!choca)
+                return;
+            const int libre = libreDe(elegido, kTriangulo);
+            elegido[kCamara] = libre < 0 ? kTriangulo : libre;
+        }
+
         // informe: los 20 primeros bytes del de scePadRead. Una eleccion invalida (fuera de 0-7 o con dos acciones en
-        // un boton) no cambia nada.
+        // un boton) no cambia nada. Es una permutacion: cada boton del juego de una accion recibe el fisico elegido, y
+        // un boton fisico que ninguna accion usa como suyo del juego se lee suelto si alguna accion lo usa.
         inline void reasignar(uint8_t *informe, const int elegido[kAcciones])
         {
             if (!eleccionValida(elegido) || esDelJuego(elegido))
@@ -3028,7 +3437,7 @@ namespace
                 if (!delJuego)
                     for (int a = 0; a < kAcciones; ++a)
                         if (elegido[a] == b)
-                            fuente = b == kTriangulo ? libreDe(elegido, b) : -1;
+                            fuente = -1;
                 const uint8_t mascara = static_cast<uint8_t>(1u << kBoton[b].bit);
                 const bool pulsado = fuente >= 0 && (byte3 & (1u << kBoton[fuente].bit)) == 0u;
                 salida = static_cast<uint8_t>(pulsado ? (salida & ~mascara) : (salida | mascara));
@@ -3075,6 +3484,126 @@ namespace
             return !c.foto && c.partida && c.servidor == 4u && c.repeticion == 0u && c.coche == 4u &&
                    !avisoConPulsacion(c.aviso);
         }
+
+        // controles-en-pausa S6 (asignar pulsando): el boton b pasa a la accion; si otra lo tenia, esa va a su boton del
+        // juego si queda libre o, si no, al primero libre en kOrdenLibre (X, cuadrado, circulo, triangulo, L1, R1, L2,
+        // R2). Sustituye al intercambio de S3 en la pagina del juego (la ventana F2 sigue intercambiando). Devuelve la
+        // accion movida, -1 si ninguna (boton libre o el suyo) o -2 sin cambiar nada: eleccion invalida, accion o boton
+        // fuera de rango, o la accion o la movida fijadas por su variable (fija).
+        constexpr int kOrdenLibre[kBotones] = {0, 1, 2, 7, 3, 4, 5, 6};
+        inline int asignarPulsando(int elegido[kAcciones], int accion, int boton, const bool fija[kAcciones])
+        {
+            if (accion < 0 || accion >= kAcciones || boton < 0 || boton >= kBotones || !eleccionValida(elegido) ||
+                fija[accion])
+                return -2;
+            int otra = -1;
+            for (int a = 0; a < kAcciones; ++a)
+                if (a != accion && elegido[a] == boton)
+                    otra = a;
+            if (otra >= 0 && fija[otra])
+                return -2;
+            elegido[accion] = boton;
+            if (otra < 0)
+                return -1;
+            const auto libre = [&](int b)
+            {
+                for (int a = 0; a < kAcciones; ++a)
+                    if (a != otra && elegido[a] == b)
+                        return false;
+                return true;
+            };
+            int nuevo = kBotonDelJuego[otra];
+            for (int k = 0; k < kBotones && !libre(nuevo); ++k)
+                nuevo = kOrdenLibre[k];
+            elegido[otra] = nuevo;
+            return otra;
+        }
+
+        // S6: la fila que espera un boton (CONTROLES PC). pulsados: bit b (0-7) el boton b, bit 8 START (kStart). Al
+        // empezar espera a que el mando suelte todo (el X que la abrio); despues el primer boton pulsado queda elegido
+        // (estado 2) y START cancela, como kSegundosCaptura sin pulsar nada (estado 3). Mientras espera, el menu no ve
+        // nada (kOcultarTodo: botones, START, cruceta y sticks); al acabar, lo que cada mando tenia pulsado sigue oculto
+        // hasta soltarlo, para que el boton elegido no acepte ni vuelva atras en el menu.
+        constexpr uint16_t kStart = 1u << 8;
+        constexpr uint16_t kOcultarTodo = 0x3FFu;
+        constexpr double kSegundosCaptura = 5.0;
+        struct Captura
+        {
+            int estado = 0; // 0 nada, 1 esperando, 2 elegido, 3 cancelado
+            int accion = -1;
+            int boton = -1;
+            double desde = 0.0;
+            bool soltado[2] = {false, false};
+            uint16_t retener[2] = {0u, 0u};
+        };
+
+        inline void empezarCaptura(Captura &c, int accion, double ahora)
+        {
+            c.estado = 1;
+            c.accion = accion;
+            c.boton = -1;
+            c.desde = ahora;
+            c.soltado[0] = c.soltado[1] = false;
+            c.retener[0] = c.retener[1] = 0u;
+        }
+
+        // Un informe del mando puerto (0 o 1): devuelve lo que el menu no debe ver (para ocultar()).
+        inline uint16_t pasoCaptura(Captura &c, int puerto, uint16_t pulsados, double ahora)
+        {
+            if (puerto < 0 || puerto > 1)
+                return 0u;
+            if (c.estado == 1)
+            {
+                if (ahora - c.desde >= kSegundosCaptura)
+                    c.estado = 3;
+                else if (!c.soltado[puerto])
+                    c.soltado[puerto] = (pulsados & 0x1FFu) == 0u;
+                else if ((pulsados & kStart) != 0u)
+                    c.estado = 3;
+                else
+                    for (int b = 0; b < kBotones && c.estado == 1; ++b)
+                        if ((pulsados & (1u << b)) != 0u)
+                        {
+                            c.boton = b;
+                            c.estado = 2;
+                        }
+                if (c.estado == 1)
+                    return kOcultarTodo;
+                c.retener[0] = c.retener[1] = 0x1FFu;
+            }
+            c.retener[puerto] = static_cast<uint16_t>(c.retener[puerto] & pulsados);
+            return c.retener[puerto];
+        }
+
+        // informe: los 20 primeros bytes del de scePadRead (activos a 0: START es el bit 3 del byte 2).
+        inline uint16_t pulsadosDe(const uint8_t *informe)
+        {
+            uint16_t pulsados = (informe[2] & 0x08u) == 0u ? kStart : 0u;
+            for (int b = 0; b < kBotones; ++b)
+                if ((informe[3] & (1u << kBoton[b].bit)) == 0u)
+                    pulsados = static_cast<uint16_t>(pulsados | (1u << b));
+            return pulsados;
+        }
+
+        inline void ocultar(uint8_t *informe, uint16_t mascara)
+        {
+            for (int b = 0; b < kBotones; ++b)
+                if ((mascara & (1u << b)) != 0u)
+                {
+                    informe[3] = static_cast<uint8_t>(informe[3] | (1u << kBoton[b].bit));
+                    informe[kBoton[b].presion] = 0u;
+                }
+            if ((mascara & kStart) != 0u)
+                informe[2] = static_cast<uint8_t>(informe[2] | 0x08u);
+            if (mascara == kOcultarTodo)
+            {
+                informe[2] = static_cast<uint8_t>(informe[2] | 0xF0u); // cruceta
+                for (int i = 8; i < 12; ++i)
+                    informe[i] = 0u;
+                for (int i = 4; i < 8; ++i)
+                    informe[i] = 0x80u; // sticks en el centro
+            }
+        }
     }
     // F1CONTROLES-PURO-FIN
 
@@ -3082,9 +3611,10 @@ namespace
     {
         const char *const kNombres[kBotones] = {"cruz", "cuadrado", "circulo", "l1", "r1", "l2", "r2", "triangulo"};
         const char *const kClaves[kAcciones] = {"boton_acelerar", "boton_frenar", "boton_subir_marcha",
-                                                "boton_bajar_marcha", "boton_mirar_atras"};
-        const char *const kVariables[kAcciones] = {"PS2X_BOTON_ACELERAR", "PS2X_BOTON_FRENAR", "PS2X_BOTON_SUBIR_MARCHA",
-                                                   "PS2X_BOTON_BAJAR_MARCHA", "PS2X_BOTON_MIRAR_ATRAS"};
+                                                "boton_bajar_marcha", "boton_mirar_atras", "boton_camara"};
+        const char *const kVariables[kAcciones] = {"PS2X_BOTON_ACELERAR",     "PS2X_BOTON_FRENAR",
+                                                   "PS2X_BOTON_SUBIR_MARCHA", "PS2X_BOTON_BAJAR_MARCHA",
+                                                   "PS2X_BOTON_MIRAR_ATRAS",  "PS2X_BOTON_CAMARA"};
 
         // El ajuste (settings.ini, o la variable si lo fija); sin el, el boton del juego original.
         int botonElegido(int accion)
@@ -3107,7 +3637,7 @@ namespace
 
         struct Estado
         {
-            int elegido[kAcciones] = {0, 1, 6, 5, 4};
+            int elegido[kAcciones] = {0, 1, 6, 5, 4, 7};
             double leidoEn = -1.0e9;
             bool mirado[2] = {false, false};
             Conduccion conduccion[2]; // la ultima registrada de cada puerto
@@ -3173,6 +3703,7 @@ namespace
                 int nuevo[kAcciones];
                 for (int a = 0; a < kAcciones; ++a)
                     nuevo[a] = botonElegido(a);
+                asentarCamara(nuevo); // S5: una variable de antes con otra accion en triangulo
                 if (std::memcmp(nuevo, e.elegido, sizeof(nuevo)) != 0)
                 {
                     std::memcpy(e.elegido, nuevo, sizeof(nuevo));
@@ -3180,13 +3711,29 @@ namespace
                         std::cout << "[f1-06:controles] t=" << ahora << " ajustes acelerar=" << kNombres[nuevo[0]]
                                   << " frenar=" << kNombres[nuevo[1]] << " subir_marcha=" << kNombres[nuevo[2]]
                                   << " bajar_marcha=" << kNombres[nuevo[3]] << " mirar_atras=" << kNombres[nuevo[4]]
+                                  << " camara=" << kNombres[nuevo[5]]
                                   << (eleccionValida(nuevo) ? "" : " (invalidos: sin reasignar)") << std::endl;
                 }
             }
             if (puerto > 1u)
                 return;
             const Conduccion c = conduciendo(rdram, puerto);
-            const bool activo = c.activo;
+            // revision-usuario-24nov T1: el contexto de la guarda de las funciones propias (ps2_port_context.h), con lo
+            // mismo que decide si se conduce; la reasignacion pasa tambien por ella (activa() la estrecha al coche en
+            // pista).
+            ps2x::GameSample muestra;
+            muestra.game = c.partida;
+            muestra.server = c.servidor;
+            muestra.replay = c.repeticion;
+            muestra.car = c.coche;
+            muestra.notice = c.aviso;
+            muestra.loading = ahora - g_cargaVista.load(std::memory_order_relaxed) < 0.5;
+            const ps2x::PortContext contexto = ps2x::classifyGame(muestra);
+            if (puerto == 0u)
+                ps2x::publishGameContext(contexto);
+            const bool activo =
+                c.activo && ps2x::portFeatureAllowed(ps2x::PortFeature::ControlsRemap,
+                                                     ps2x::portContext(contexto, c.foto, false));
             if (!e.mirado[puerto] || !(c == e.conduccion[puerto]))
             {
                 // Registra cada cambio de lo que decide (asi se ve el motivo), no solo el de activa/inactiva.
@@ -3232,6 +3779,117 @@ namespace
                 }
             }
         }
+
+        // controles-en-pausa S6: la fila de CONTROLES PC que espera un boton (hilo del EE: el puente de os.getenv y
+        // scePadRead). Las acciones fijadas por su variable PS2X_BOTON_* puesta antes de arrancar no cambian (el
+        // runtime tampoco las deja); el runtime pone esas variables desde settings.ini, asi que no basta con mirarlas.
+        Captura g_captura;
+
+        bool fijada(int accion)
+        {
+#if defined(PS2X_ENABLE_DEBUG_UI)
+            return ps2x::startupOptions().forced.count(kClaves[accion]) != 0u;
+#else
+            (void)accion;
+            return true;
+#endif
+        }
+
+        // Asigna el boton a la accion con la regla de S6 en las opciones del runtime (como las filas: lo que se ve y lo
+        // que usa el juego; se guarda desde la pagina). Primero la movida, en un boton libre (o en el que deja la
+        // accion: el intercambio del runtime da entonces el mismo resultado) y luego la accion, en un boton ya libre.
+        bool asignarEnElMenu(int accion, int boton, double ahora)
+        {
+#if defined(PS2X_ENABLE_DEBUG_UI)
+            int antes[kAcciones], elegido[kAcciones];
+            bool fija[kAcciones];
+            for (int a = 0; a < kAcciones; ++a)
+            {
+                antes[a] = elegido[a] = botonElegido(a);
+                fija[a] = fijada(a);
+            }
+            const int otra = asignarPulsando(elegido, accion, boton, fija);
+            bool bien = otra != -2;
+            if (bien && otra >= 0)
+                bien = PS2OptionsMenu::setGameOptionNumber(kClaves[otra], static_cast<float>(elegido[otra]));
+            if (bien && elegido[accion] != botonElegido(accion))
+                bien = PS2OptionsMenu::setGameOptionNumber(kClaves[accion], static_cast<float>(elegido[accion]));
+            g_estado.leidoEn = -1.0e9; // el siguiente informe relee los ajustes
+            std::cout << "[f1-06:controles] t=" << ahora << " asignar " << kClaves[accion] << "="
+                      << (boton >= 0 && boton < kBotones ? kNombres[boton] : "?");
+            if (otra >= 0)
+                std::cout << ", " << kClaves[otra] << " " << kNombres[antes[otra]] << " -> " << kNombres[elegido[otra]];
+            std::cout << (bien ? "" : " (no se puede)") << std::endl;
+            return bien;
+#else
+            (void)accion;
+            (void)boton;
+            (void)ahora;
+            return false;
+#endif
+        }
+
+        // Tras las pulsaciones de prueba (el guion pulsa como el jugador): mira la espera y oculta al menu lo que toca.
+        void capturaEnInforme(uint8_t *rdram, uint32_t puerto, uint32_t datos, double ahora)
+        {
+            Captura &c = g_captura;
+            if (puerto > 1u || (c.estado != 1 && c.retener[0] == 0u && c.retener[1] == 0u))
+                return;
+            uint8_t informe[20];
+            for (uint32_t i = 0; i < 20u; ++i)
+                informe[i] = rdram[(datos + i) & PS2_RAM_MASK];
+            const int antes = c.estado;
+            const uint16_t ocultos = pasoCaptura(c, static_cast<int>(puerto), pulsadosDe(informe), ahora);
+            if (antes == 1 && c.estado == 2)
+                asignarEnElMenu(c.accion, c.boton, ahora);
+            else if (antes == 1 && c.estado == 3)
+                std::cout << "[f1-06:controles] t=" << ahora << " espera de " << kClaves[c.accion]
+                          << " cancelada (" << (ahora - c.desde >= kSegundosCaptura ? "5 s" : "START") << ")"
+                          << std::endl;
+            if (ocultos == 0u)
+                return;
+            ocultar(informe, ocultos);
+            for (uint32_t i = 0; i < 20u; ++i)
+                rdram[(datos + i) & PS2_RAM_MASK] = informe[i];
+        }
+
+        // Puente de CONTROLES PC (kPaginaControlesPc); clave sin "ps2x:". "capturar" con la accion (0-5) empieza la
+        // espera (1, o 0 si la accion esta fijada); "captura" dice como va (Captura::estado). Un boton_* con valor (las
+        // flechas de la fila) usa la misma regla que la espera. false si no es una de ellas.
+        bool puente(const std::string &clave, bool conValor, float valor, bool &hay, float &resultado)
+        {
+            const double ahora = segundosDesdeArranque();
+            if (clave == "capturar")
+            {
+                const long accion = conValor ? std::lround(valor) : -1;
+                // revision-usuario-24nov T1: solo en los menus donde esta CONTROLES PC (la guarda de contexto).
+                const bool puede = accion >= 0 && accion < kAcciones && !fijada(static_cast<int>(accion)) &&
+                                   ps2x::portAllows(ps2x::PortFeature::PcControlsCapture);
+                if (puede)
+                    empezarCaptura(g_captura, static_cast<int>(accion), ahora);
+                std::cout << "[f1-06:controles] t=" << ahora << " espera de "
+                          << (accion >= 0 && accion < kAcciones ? kClaves[accion] : "?")
+                          << (puede ? "" : " (no se puede)") << std::endl;
+                resultado = puede ? 1.0f : 0.0f;
+                hay = true;
+                return true;
+            }
+            if (clave == "captura")
+            {
+                resultado = static_cast<float>(g_captura.estado);
+                hay = true;
+                return true;
+            }
+            for (int a = 0; a < kAcciones && conValor; ++a)
+                if (clave == kClaves[a])
+                {
+                    asignarEnElMenu(a, static_cast<int>(std::lround(valor)), ahora);
+                    resultado = static_cast<float>(botonElegido(a));
+                    hay = true;
+                    return true;
+                }
+            return false;
+        }
     }
 
     namespace volante
@@ -3260,7 +3918,11 @@ namespace
         if (puerto == 0u)
             pilotar(rdram, datos, ahora);
         if (puerto != 0u)
+        {
+            if (GPR_U32(ctx, 2) != 0u)
+                controles::capturaEnInforme(rdram, puerto, datos, ahora); // S6: tambien el mando 2
             return;
+        }
         for (PulsacionProgramada &p : g_pulsaciones)
         {
             if (ahora >= p.segundo && (ahora < p.segundo + p.duracion || p.lecturas == 0u))
@@ -3277,6 +3939,8 @@ namespace
                     rdram[(datos + static_cast<uint32_t>(p.byteStick)) & PS2_RAM_MASK] = p.valorStick;
             }
         }
+        if (GPR_U32(ctx, 2) != 0u)
+            controles::capturaEnInforme(rdram, puerto, datos, ahora); // S6: la fila que espera un boton
         volante::espejo(rdram, datos); // F1_VOLANTE_FALSO: el volante del juego sigue a este mando
     }
 
@@ -5104,12 +5768,12 @@ namespace
         static bool congelado = false;
         if (ctx->pc == kPasosCarrera)
             g_marchas.nFotograma = GPR_U32(ctx, 4);
-        // Nativizacion T10: MODO FOTO de la pausa del juego; se enciende cuando la pausa ya se ha cerrado (+ 0x568).
+        // Nativizacion T10: MODO FOTO de la pausa del juego; se enciende cuando la pausa ya se ha cerrado.
+        // revision-usuario-24nov T1: espera mientras la guarda no deja encender el modo foto (la pausa: servidor 3; +0x568
+        // vale 0 en la pausa de la carrera rapida y 0xFFFFFFFF en todo el fin de semana de GP).
         if (ctx->pc == kPasosCarrera)
-        {
-            const uint32_t juego = leer32(rdram, kJuegoActual);
-            ps2x::servePhotoModeRequest(punteroEe(juego) && leer32(rdram, juego + 0x568u) != 0u);
-        }
+            ps2x::servePhotoModeRequest(
+                !ps2x::portFeatureAllowed(ps2x::PortFeature::PhotoModeToggle, ps2x::gameContext()));
         const bool congelar = ps2x::photoModeActive() && ctx->pc == kPasosCarrera;
         if (congelar != congelado)
         {
@@ -5221,8 +5885,12 @@ namespace
     // (con la velocidad guardada en 0x477598) y el zoom (0x477558, 0x47755C). En el modo foto func_30F080 se llama con la
     // mascara sin esos bits (ps2x::photoModeSpeedEffectsMask) y despues vuelve a ser la de antes: las opciones del jugador
     // y la carrera no cambian. (El byte del jugador lo mira tambien cada fotograma func_1FBA18, la camara de cabina: 4
-    // vibracion, 8 cabina fija; su matriz la sustituye la camara libre.) [f1-06:modo-foto] al entrar (la mascara y como se
-    // dibuja) y al salir (la mascara, el byte del jugador 1 y las tres opciones del perfil, que no cambian).
+    // vibracion, 8 cabina fija; su matriz la sustituye la camara libre.)
+    // revision-usuario-25nov T3 (S1): no solo en el modo foto, en todo lo que para el movimiento
+    // (ps2x::portMotionFrozenNow): las dos pausas del juego y la repeticion quieta (K/SELECT). En la repeticion parada a
+    // mucha velocidad el desenfoque y el zoom seguian moviendo la imagen; en carrera y con la repeticion en marcha, como
+    // en el juego. [f1-06:quieto] al pararse (la mascara y como se dibuja) y al seguir (la mascara, el byte del jugador 1
+    // y las tres opciones del perfil, que no cambian), con el contexto.
     constexpr uint32_t kEfectosVelocidad = 0x0030F080u;
     constexpr uint32_t kEfectosVelocidadMascara = 0xCu;
     constexpr uint32_t kPunteroConfiguracion = 0x0049ED94u; // el objeto de configuracion (opcion panoramica, mas abajo)
@@ -5231,15 +5899,17 @@ namespace
     void efectosVelocidad(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
         const uint32_t objeto = GPR_U32(ctx, 4);
-        const bool foto = ps2x::photoModeActive();
+        const bool quieto = ps2x::portMotionFrozenNow();
         static bool anterior = false;
-        if (ctx->pc == kEfectosVelocidad && punteroEe(objeto) && foto != anterior)
+        if (ctx->pc == kEfectosVelocidad && punteroEe(objeto) && quieto != anterior)
         {
-            anterior = foto;
+            anterior = quieto;
             const uint32_t mascara = leer32(rdram, objeto + kEfectosVelocidadMascara);
-            std::cout << "[f1-06:modo-foto] t=" << segundosDesdeArranque() << " efectos de velocidad 0x" << std::hex << objeto
-                      << ": mascara 0x" << mascara;
-            if (foto)
+            std::cout << "[f1-06:quieto] t=" << segundosDesdeArranque() << " efectos de velocidad"
+                      << (quieto ? " parados en " : " siguen en ") << ps2x::portContextName(ps2x::portContextNow())
+                      << (ps2x::replayScrubStill() ? " (repeticion quieta)" : "") << ": objeto 0x" << std::hex
+                      << objeto << ", mascara 0x" << mascara;
+            if (quieto)
                 std::cout << " dibujada como 0x" << ps2x::photoModeSpeedEffectsMask(mascara, true);
             else
             {
@@ -5254,7 +5924,7 @@ namespace
             }
             std::cout << std::dec << std::endl;
         }
-        if (ctx->pc != kEfectosVelocidad || !foto || !punteroEe(objeto)) // solo al entrar en la funcion
+        if (ctx->pc != kEfectosVelocidad || !quieto || !punteroEe(objeto)) // solo al entrar en la funcion
         {
             g_efectosVelocidadOriginal(rdram, ctx, runtime);
             return;
@@ -5275,17 +5945,91 @@ namespace
     // las otras ramas. Con el coche congelado a mucha velocidad el ruido no para: el volante "baila". El juego se salta
     // todo func_22EE60 cuando *(*0x3FE5BC + 0x60) no es cero (su pausa); el modo foto hace lo mismo: no se llama, el
     // piloto se queda como estaba y al salir sigue desde ahi.
+    // revision-usuario-24nov T2 (S2): no solo en el modo foto, en todo lo que para el movimiento
+    // (ps2x::portMotionFrozenNow, ps2_port_context.h): las dos pausas del juego y la repeticion quieta (K/SELECT, o J/L2
+    // mantenida: cero pasos, pero el juego sigue dibujando y el ruido de la velocidad movia las manos y el casco).
     constexpr uint32_t kAnimacionPiloto = 0x0022EE60u;
     PS2Runtime::RecompiledFunction g_animacionPilotoOriginal = nullptr;
 
+    // [f1-06:quieto] cada vez que una de las dos (que, 0 piloto, 1 temblor) se para o sigue, con el contexto.
+    void registrarQuieto(int que, bool quieto)
+    {
+        static bool anterior[2] = {false, false};
+        if (anterior[que] == quieto)
+            return;
+        anterior[que] = quieto;
+        std::cout << "[f1-06:quieto] t=" << segundosDesdeArranque() << (que == 0 ? " piloto" : " temblor de la camara")
+                  << (quieto ? " parado en " : " sigue en ") << ps2x::portContextName(ps2x::portContextNow())
+                  << (ps2x::replayScrubStill() ? " (repeticion quieta)" : "") << std::endl;
+    }
+
     void animacionPiloto(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
-        if (ctx->pc == kAnimacionPiloto && ps2x::photoModeActive()) // solo al entrar en la funcion
+        if (ctx->pc == kAnimacionPiloto) // solo al entrar en la funcion
         {
-            ctx->pc = GPR_U32(ctx, 31);
-            return;
+            const bool quieto = ps2x::portMotionFrozenNow();
+            registrarQuieto(0, quieto);
+            if (quieto)
+            {
+                ctx->pc = GPR_U32(ctx, 31);
+                return;
+            }
         }
         g_animacionPilotoOriginal(rdram, ctx, runtime);
+    }
+
+    // revision-usuario-24nov T2 (S2): el temblor de la velocidad de la camara de cabina. func_1FC1B8 (camara rigida) llama
+    // cada fotograma de dibujo a func_1FBA18(modos, matriz) con una copia de su matriz de 4 x 4 en la pila; para los
+    // tipos 2, 3, 4 y 9 (encima del casco, cockpit, morro, a bordo ancha; camara-tv L5) le suma el temblor (lo saca del
+    // coche con func_22DFB8, lo suaviza en modos + 0xA4, + 0x100..+ 0x108) y la gira. No depende de los pasos de la
+    // carrera: con la repeticion quieta o en una pausa seguia temblando. Parado (ps2x::portMotionFrozenNow) no se llama:
+    // su estado no avanza y al seguir continua igual; la matriz queda como la dejo la ultima llamada en marcha si la de
+    // entrada es la misma (el coche no se mueve) y, si no (otra camara), sin temblor.
+    constexpr uint32_t kTemblorCabina = 0x001FBA18u;
+    PS2Runtime::RecompiledFunction g_temblorCabinaOriginal = nullptr;
+
+    struct TemblorGuardado
+    {
+        uint32_t modos = 0u;
+        bool valido = false;
+        uint8_t antes[64] = {};
+        uint8_t despues[64] = {};
+    };
+    TemblorGuardado g_temblores[4]; // hilo del EE; uno por objeto de modos (pantalla partida: dos)
+
+    void temblorCabina(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        const uint32_t modos = GPR_U32(ctx, 4), matriz = GPR_U32(ctx, 5);
+        if (ctx->pc != kTemblorCabina || !punteroEe(modos) ||
+            ((matriz & PS2_RAM_MASK) + 64u) > PS2_RAM_SIZE)
+        {
+            g_temblorCabinaOriginal(rdram, ctx, runtime);
+            return;
+        }
+        TemblorGuardado *guardado = &g_temblores[0];
+        for (TemblorGuardado &g : g_temblores)
+            if (g.modos == modos || g.modos == 0u)
+            {
+                guardado = &g;
+                break;
+            }
+        if (guardado->modos != modos)
+            *guardado = TemblorGuardado{};
+        guardado->modos = modos;
+        uint8_t *m = rdram + (matriz & PS2_RAM_MASK);
+        const bool quieto = ps2x::portMotionFrozenNow();
+        registrarQuieto(1, quieto);
+        if (!quieto)
+        {
+            std::memcpy(guardado->antes, m, 64u);
+            g_temblorCabinaOriginal(rdram, ctx, runtime);
+            std::memcpy(guardado->despues, m, 64u);
+            guardado->valido = true;
+            return;
+        }
+        if (guardado->valido && std::memcmp(guardado->antes, m, 64u) == 0)
+            std::memcpy(m, guardado->despues, 64u);
+        ctx->pc = GPR_U32(ctx, 31);
     }
 
     int porcentajeFov()
@@ -5992,7 +6736,8 @@ end
 )lua";
 
     // OPTIONS de la pausa: sus tablas se llenan al cargar el trozo; la entrada nueva va detras de goTVSettings (DISPLAY
-    // SETTINGS), con la misma salida. Nativizacion T10: con modo de pantalla y volumen.
+    // SETTINGS), con la misma salida. Nativizacion T10: con modo de pantalla y volumen. controles-en-pausa (S1, S4):
+    // CONTROLES PC (pagina 6) detras, con la misma salida; CONFIRM guarda como en GRAFICOS PC.
     constexpr const char *kExtensionOpcionesPausa = R"lua(
 if Menu and Menu.mMenuOutcomeItems and Menu.mMenuTextItems and Menu.mMenuCallbackItems then
   local G = os.getenv
@@ -6017,6 +6762,18 @@ if Menu and Menu.mMenuOutcomeItems and Menu.mMenuTextItems and Menu.mMenuCallbac
     if Menu.mHelpText then table.insert(Menu.mHelpText, k + 1, nota) end
     if Menu.mMenuSelectableItems then table.insert(Menu.mMenuSelectableItems, k + 1, true) end
     table.insert(Menu.mMenuCallbackItems, k + 1, function() G("ps2x:pagina", 1) end)
+    -- controles-en-pausa S1/S4: CONTROLES PC (pagina 6) detras de GRAFICOS PC, con la misma salida.
+    titulo = "PC CONTROLS"
+    nota = "PC controls: the buttons to accelerate, brake, shift up, shift down, look behind and change the camera when driving."
+    if game.language() == game.spanish then
+      titulo = "CONTROLES PC"
+      nota = "Controles del PC: el bot\195\179n de acelerar, frenar, subir y bajar de marcha, mirar atr\195\161s y cambiar la c\195\161mara al conducir."
+    end
+    table.insert(Menu.mMenuTextItems, k + 2, titulo)
+    table.insert(Menu.mMenuOutcomeItems, k + 2, "goTVSettings")
+    if Menu.mHelpText then table.insert(Menu.mHelpText, k + 2, nota) end
+    if Menu.mMenuSelectableItems then table.insert(Menu.mMenuSelectableItems, k + 2, true) end
+    table.insert(Menu.mMenuCallbackItems, k + 2, function() G("ps2x:pagina", 6) end)
   end
 end
 )lua";
@@ -6105,7 +6862,10 @@ end
     // (Nativizacion T7) igual en el menu principal; la pausa no lleva esa fila ni recuerda nada: las filas de mas de
     // GRAFICOS PC van en un trozo aparte (=ps2x:graficos-pc), que la pausa tambien carga desde Nativizacion T10 (modo
     // de pantalla y volumen, sin VALORES POR DEFECTO).
-    // CONTROLES PC (pagina 6, Controles personalizados T1) como AJUSTES PC: VALORES POR DEFECTO, recordar y descartar.
+    // CONTROLES PC (pagina 6, Controles personalizados T1) como AJUSTES PC: VALORES POR DEFECTO, recordar y descartar;
+    // en la pausa (controles-en-pausa S4) como GRAFICOS PC, sin esa fila, y el intercambio la rehace sin ella. Desde
+    // revision-usuario-24nov S5 recuerda y descarta tambien en la pausa (TRIANGULO/Atras: "ps2x:descartar" y lo del
+    // juego) y se guarda con la fila ACEPTA.
     // OPCIONES PC (pagina 5, Foto y repeticion T2): la lista de las paginas del PC del menu principal, con filas
     // ClassConfigMenuButton (como LOAD en DownloadContent: X elige la fila) y los botones SELEC./ATRAS. X abre la pagina
     // en el mismo nodo (se rehace como tras VALORES POR DEFECTO); en esas paginas, CONFIRM (guarda) y Atras/RESTABL.
@@ -6168,7 +6928,7 @@ if Menu and Menu.customActivate and Menu.pauseCustomActivate and Menu.insertItem
       local ajustes = loadstring("", trozos[n])
       if ajustes then
         setfenv(ajustes, getfenv(1))
-        ajustes()(fila, T, onoff, lista, G, function() rehacer = true end)
+        ajustes()(fila, T, onoff, lista, G, function() rehacer = true end, pausa)
       end
       return lista
     end
@@ -6255,6 +7015,14 @@ if Menu and Menu.customActivate and Menu.pauseCustomActivate and Menu.insertItem
         end
       end
     end
+    -- revision-usuario-24nov S5: en la pausa, el dialogo (ClassInfoDialog.onActivate) pone el borde derecho de las
+    -- filas en el suyo despues de Menu:onActivate(); al rehacer solo se llamaba a este, y las filas nuevas se quedaban
+    -- con el de la pantalla entera (los recuadros se iban a la derecha). Mismo borde que el dialogo.
+    if pausa and rehaciendo and gDimensionDefs then
+      local d = gDimensionDefs
+      local borde = (d.screenWidth - d.pauseDialogWidth) * 0.5 + d.pauseDialogWidth - d.dialogTextHorizantalBuffer * 2
+      for k = 1, table.getn(filas) do filas[k][1]:setItemPositionX(borde) end
+    end
   end
 
   local activar = Menu.customActivate
@@ -6292,26 +7060,97 @@ if Menu and Menu.customActivate and Menu.pauseCustomActivate and Menu.insertItem
   end
   Menu.pauseCustomActivate = function(self)
     filas = nil
-    recordada = false
+    -- revision-usuario-24nov S5: CONTROLES PC recuerda lo de al abrir tambien en la pausa (TRIANGULO lo devuelve).
+    recordada = G("ps2x:pagina") == 6
     principal = false
-    cambiarPagina(self, G("ps2x:pagina"))
-    if G("ps2x:pagina") == 1 then
-      self.mMenuTitle = titulo(1)
+    local n = G("ps2x:pagina")
+    cambiarPagina(self, n)
+    -- controles-en-pausa S1/S4: GRAFICOS PC y CONTROLES PC (OPTIONS de la pausa).
+    if n == 1 or n == 6 then
+      self.mMenuTitle = titulo(n)
       if Dialog then Dialog.mDialogTitle = self.mMenuTitle end
-      return pagina(self, true, 1)
+      return pagina(self, true, n)
     end
     self.mMenuTitle = "MEN_DS"
     if Dialog then Dialog.mDialogTitle = localised.string("MEN_DS") end
     return activarPausa(self)
   end
+  -- animacion-paginas-pc T1 (como F1 05 opciones-pc T8b): el cambio de pagina dentro del nodo lleva la transicion del
+  -- juego, que el motor solo hace al cambiar de nodo (onTransitionIn/Out: Menu:onTransition y draw.alphafade en
+  -- 0,5 s). En la primera mitad salen las filas viejas, a mitad se cambia la pagina (mostrar) y en la segunda entran
+  -- las nuevas. El estado va en campos de Menu: el trozo esta en el limite de locales.
+  Menu.ps2xAbrir = function(n, fila)
+    Menu.ps2xAnim = {inicio = os.time(), cuadros = 0, pagina = {n, fila}}
+  end
+  Menu.ps2xCambiar = function()
+    local c = Menu.ps2xAnim and Menu.ps2xAnim.pagina
+    if not c then return end
+    Menu.ps2xAnim.pagina = nil
+    mostrar(Menu, c[1], c[2])
+  end
+  -- Un fotograma; f es la fraccion de 0,5 s pasada, por os.time o contando fotogramas a 60 por segundo si el reloj
+  -- se para.
+  Menu.ps2xPaso = function()
+    local a = Menu.ps2xAnim
+    a.cuadros = a.cuadros + 1
+    local f = math.max((os.time() - a.inicio) / 0.5, a.cuadros / 30)
+    if f >= 0.5 then Menu.ps2xCambiar() end
+    if f >= 1 then
+      Menu.ps2xAnim = nil
+      Menu:onTransition(1)
+      draw.alphafade(1)
+    elseif a.pagina then
+      Menu:onTransition(math.max(0, (0.5 - f) * 2))
+      draw.alphafade(1 - f)
+    else
+      Menu:onTransition(math.max(0, (f - 0.5) * 2))
+      draw.alphafade(f)
+    end
+  end
+  -- La pausa pone su propio Menu.onRender (DisplaySettings F0.13) y no tiene cambios de pagina.
+  if Menu.onRender and Menu.onTransition and draw and draw.alphafade then
+    Menu.ps2xDibujar = Menu.onRender
+    Menu.onRender = function(self)
+      if Menu.ps2xAnim then
+        local bien = pcall(Menu.ps2xPaso)
+        if not bien then
+          Menu.ps2xAnim = nil
+          pcall(draw.alphafade, 1)
+        end
+      end
+      return Menu.ps2xDibujar(self)
+    end
+  else
+    Menu.ps2xAbrir = function(n, fila) mostrar(Menu, n, fila) end
+  end
+  -- Las transiciones del motor (salir o entrar en el nodo) mandan sobre la nuestra.
+  if onTransitionIn and onTransitionOut then
+    Menu.ps2xEntrar = onTransitionIn
+    Menu.ps2xSalir = onTransitionOut
+    onTransitionIn = function(t, total)
+      Menu.ps2xAnim = nil
+      return Menu.ps2xEntrar(t, total)
+    end
+    onTransitionOut = function(t, total)
+      Menu.ps2xAnim = nil
+      return Menu.ps2xSalir(t, total)
+    end
+  end
   if desactivar then
     Menu.customDeactivate = function(self)
+      Menu.ps2xAnim = nil
       desactivar(self)
       filas = nil
     end
   end
   if seleccionar then
     onSelect = function(p)
+      -- X durante la primera mitad de un cambio de pagina lo termina de golpe.
+      if p == 1 and Menu.ps2xAnim and Menu.ps2xAnim.pagina then return Menu.ps2xCambiar() end
+      -- controles-en-pausa S6: X en una fila de CONTROLES PC la pone a esperar un boton (ni guarda ni sale).
+      if p == 1 and filas ~= nil and filas[Menu.mCurrentMenuItem] and filas[Menu.mCurrentMenuItem][1].ps2xCapturar then
+        return filas[Menu.mCurrentMenuItem][1].ps2xCapturar()
+      end
       -- Una fila con una funcion en la tercera columna (CONTRASENA de JUEGO EN RED PC) hace lo suyo con X; le pasa
       -- como rehacer la pagina al volver (al cerrar el teclado del juego no se llama a customActivate).
       if p == 1 and filas ~= nil and principal then
@@ -6328,35 +7167,44 @@ if Menu and Menu.customActivate and Menu.pauseCustomActivate and Menu.insertItem
         if f and f[3] then
           sfx.play(sfx.accept)
           filaPc = Menu.mCurrentMenuItem
-          mostrar(Menu, f[3])
+          Menu.ps2xAbrir(f[3])
         end
         return
       end
       if p == 1 and filas ~= nil then G("ps2x:guardar") end
       if p == 1 and filas ~= nil and principal then
         sfx.play(sfx.accept)
-        return mostrar(Menu, 5, filaPc)
+        return Menu.ps2xAbrir(5, filaPc)
       end
       return seleccionar(p)
     end
   end
   local function trasCambiar(original)
     return function(p)
+      -- Una flecha durante la primera mitad de un cambio de pagina lo termina de golpe.
+      if Menu.ps2xAnim and Menu.ps2xAnim.pagina then return Menu.ps2xCambiar() end
       local r = original(p)
       if rehacer and filas ~= nil then
         rehacer = false
-        pagina(Menu, false, ultimaPagina, true)
+        -- Con filas y sin principal es la pausa (CONTROLES PC tras un intercambio): sin VALORES POR DEFECTO.
+        pagina(Menu, not principal, ultimaPagina, true)
       end
       return r
     end
   end
   local function trasDeshacer(original, sonido)
     return function(p)
+      -- TRIANGULO/Atras durante la primera mitad de un cambio de pagina lo termina de golpe.
+      if p == 1 and Menu.ps2xAnim and Menu.ps2xAnim.pagina then return Menu.ps2xCambiar() end
+      if p == 1 and filas ~= nil and recordada and not principal then
+        G("ps2x:descartar")
+        return original(p)
+      end
       if p == 1 and filas ~= nil and recordada then
         Menu:revertValues()
         G("ps2x:descartar")
         sfx.play(sfx[sonido])
-        return mostrar(Menu, 5, filaPc)
+        return Menu.ps2xAbrir(5, filaPc)
       end
       return original(p)
     end
@@ -6395,8 +7243,8 @@ return function(fila, T, onoff, lista)
     T("Ajustes del PC: v\195\173deos de inicio, latencia y sonido mono, vibraci\195\179n, daltonismo y tecla de foto.",
       "PC settings: intro videos, audio latency, mono sound, vibration, colour blindness filter and photo key."))
   boton(6, T("CONTROLES PC", "PC CONTROLS"),
-    T("Controles del PC: el bot\195\179n de acelerar, frenar, subir y bajar de marcha y mirar atr\195\161s al conducir.",
-      "PC controls: the buttons to accelerate, brake, shift up, shift down and look behind when driving."))
+    T("Controles del PC: el bot\195\179n de acelerar, frenar, subir y bajar de marcha, mirar atr\195\161s y cambiar la c\195\161mara al conducir.",
+      "PC controls: the buttons to accelerate, brake, shift up, shift down, look behind and change the camera when driving."))
   boton(4, T("JUEGO EN RED PC", "PC NETPLAY"),
     T("Juego en red del PC: anfitri\195\179n, puerto, calidad de la imagen, direcciones p\195\186blicas, estado y contrase\195\177a.",
       "PC netplay: host, port, picture quality, public addresses, state and password."))
@@ -6481,20 +7329,61 @@ end
     // intercambia en el runtime (ps2x::setMenuOption), asi que cada cambio rehace la pagina para que la otra fila
     // muestre su boton nuevo.
     // VALORES POR DEFECTO, como en AJUSTES PC. La fuente del juego no tiene los simbolos de los botones: van con texto.
+    // controles-en-pausa: CAMARA es la sexta fila (S2) y la pagina tambien se abre desde OPTIONS de la pausa, como
+    // GRAFICOS PC (S4): alli no lleva VALORES POR DEFECTO (pausa).
+    // S6 (asignar pulsando): X en una fila (onSelect de kExtensionPantalla llama a ps2xCapturar) la pone a esperar:
+    // muestra "PULSA UN BOTON..." (su primer valor, -1, solo durante la espera: mValueCount = 1, sin flechas) y el
+    // runtime (controles::capturaEnInforme) asigna el boton que se pulse con la regla de S6, o lo deja como estaba con
+    // START o a los 5 s; mientras, el menu no ve el mando. La fila mira como va cada vez que se dibuja (el toggle llama a
+    // setGetFunction al pintarse). Las flechas siguen pasando por los 8 botones (el -1 se salta) y usan la misma regla.
+    // revision-usuario-24nov S5: como X en una accion espera un boton, la ultima fila es ACEPTA (MSC_CON, el texto del
+    // juego; tambien en la pausa): X en ella guarda ("ps2x:guardar") y vuelve, como X en las paginas del juego. Los
+    // cambios (la espera, las flechas y VALORES POR DEFECTO) no se guardan al hacerlos: TRIANGULO/Atras vuelve a lo de
+    // al abrir la pagina ("ps2x:recordar" al abrirla, "ps2x:descartar") sin escribir settings.ini.
     constexpr const char *kTrozoControlesPc = "controles-pc";
     constexpr const char *kPaginaControlesPc = R"lua(
-return function(fila, T, onoff, lista, G, rehacer)
+return function(fila, T, onoff, lista, G, rehacer, pausa)
   local botones = {{"X", 0}, {T("CUADRADO", "SQUARE"), 1}, {T("C\195\141RCULO", "CIRCLE"), 2}, {"L1", 3}, {"R1", 4},
     {"L2", 5}, {"R2", 6}, {T("TRI\195\129NGULO", "TRIANGLE"), 7}}
-  local cambio = T(" Si otra acci\195\179n lo tiene, se intercambian.", " If another action has it, they swap.")
+  local cambio = T(" X y el bot\195\179n nuevo; START cancela. Si otra acci\195\179n lo ten\195\173a, pasa al suyo o a uno libre.",
+    " X, then the new button; START cancels. If another action had it, it takes its own or a free one.")
+  local valores = {{T("PULSA UN BOT\195\147N...", "PRESS A BUTTON..."), -1}}
+  for k = 1, 8 do valores[k + 1] = botones[k] end
+  local acciones = 0
   local function control(clave, nombre, ayuda)
-    fila(clave, nombre, botones, ayuda .. cambio)
+    local accion = acciones
+    acciones = acciones + 1
+    fila(clave, nombre, valores, ayuda .. cambio)
     local item = lista[table.getn(lista)][1]
     local poner = item.setGetFunction
     item.setGetFunction = function(v)
+      if v == nil and item.ps2xEsperando then
+        local c = G("ps2x:captura")
+        if c == 1 then return -1 end
+        item.ps2xEsperando = nil
+        item.mValueCount = table.getn(item.mValues)
+        if c == 2 then
+          sfx.play(sfx.accept)
+        else
+          sfx.play(sfx.back)
+        end
+      end
+      if v == -1 then
+        -- Las flechas llegan al -1 desde X hacia la izquierda o desde TRIANGULO hacia la derecha: se salta.
+        if poner() == botones[1][2] then v = botones[8][2] else v = botones[1][2] end
+      end
       local r = poner(v)
       if v ~= nil then rehacer() end
       return r
+    end
+    -- La fila no se deshace sola (revertValues): con la regla de S6 una a una no volverian; TRIANGULO/Atras devuelve
+    -- toda la pagina a lo de al abrirla ("ps2x:descartar", kExtensionPantalla).
+    item.revert = function() end
+    item.ps2xCapturar = function()
+      if item.ps2xEsperando or not item.mValues or G("ps2x:capturar", accion) ~= 1 then return end
+      item.ps2xEsperando = true
+      item.mValueCount = 1
+      sfx.play(sfx.accept)
     end
   end
   control("boton_acelerar", T("ACELERAR", "ACCELERATE"),
@@ -6507,8 +7396,21 @@ return function(fila, T, onoff, lista, G, rehacer)
   control("boton_bajar_marcha", T("BAJAR MARCHA", "GEAR DOWN"),
     T("El bot\195\179n que baja de marcha.", "The button that shifts down a gear."))
   control("boton_mirar_atras", T("MIRAR ATR\195\129S", "LOOK BEHIND"),
-    T("El bot\195\179n que mira hacia atr\195\161s mientras se mantiene. Con TRI\195\129NGULO, R1 cambia la c\195\161mara.",
-      "The button that looks behind while held. With TRIANGLE, R1 changes the camera."))
+    T("El bot\195\179n que mira hacia atr\195\161s mientras se mantiene.", "The button that looks behind while held."))
+  control("boton_camara", T("C\195\129MARA", "CAMERA"),
+    T("El bot\195\179n que cambia la c\195\161mara.", "The button that changes the camera."))
+  -- ACEPTA (revision-usuario-24nov S5): una fila boton (como las de OPCIONES PC); X en ella guarda y vuelve
+  -- (onSelect de kExtensionPantalla: no espera boton).
+  local function aceptar()
+    local item = {}
+    for k, f in pairs(gClassConfigMenuButton) do item[k] = f end
+    item.setItemPositionX = function() end
+    item.mTitle = "MSC_CON"
+    item.hasChanged = function() return false end
+    table.insert(lista, {item, T("X: guarda estos controles y vuelve. TRI\195\129NGULO: vuelve sin guardar, con los de antes.",
+      "X: saves these controls and goes back. TRIANGLE: goes back without saving, with the previous ones.")})
+  end
+  if pausa then return aceptar() end
   local aplicar = T("APLICAR", "APPLY")
   local defecto = ClassConfigMenuToggleItem()
   defecto.mTitle = T("VALORES POR DEFECTO", "DEFAULT VALUES")
@@ -6521,16 +7423,20 @@ return function(fila, T, onoff, lista, G, rehacer)
     end
   end
   defecto.hasChanged = function() return false end
-  table.insert(lista, {defecto, T("Izquierda o derecha: los botones del juego original (X, CUADRADO, R2, L2 y R1). CONFIRM los guarda.",
-    "Left or right: the original game's buttons (X, SQUARE, R2, L2 and R1). CONFIRM saves them.")})
+  table.insert(lista, {defecto, T("Izquierda o derecha: los botones del juego original (X, CUADRADO, R2, L2, R1 y TRI\195\129NGULO). ACEPTA los guarda.",
+    "Left or right: the original game's buttons (X, SQUARE, R2, L2, R1 and TRIANGLE). CONFIRM saves them.")})
+  aceptar()
 end
 )lua";
 
     // GRAFICOS PC (Nativizacion T7): modo de pantalla, volumen, detalle de los coches (Lejania T4), distancia del
-    // escenario (Lejania T5) y VALORES POR DEFECTO (que pone los de las nueve filas), en un trozo que la pagina pide al
-    // abrirse (=ps2x:graficos-pc): solo ocupan el monton de Lua con la pagina abierta. En la pausa (Nativizacion T10,
-    // con el monton de la carrera de 4 MB en la RAM alta) van las cuatro primeras; VALORES POR DEFECTO no, porque rehace
-    // la pagina del menu principal.
+    // escenario (Lejania T5), procesador multinucleo (rendimiento-multinucleo T8) y VALORES POR DEFECTO (que pone los de
+    // las diez filas), en un trozo que la pagina pide al abrirse (=ps2x:graficos-pc): solo ocupan el monton de Lua con
+    // la pagina abierta. En la pausa (Nativizacion T10, con el monton de la carrera de 4 MB en la RAM alta) van las cuatro
+    // primeras; PROCESADOR MULTINUCLEO no (el dialogo de la pausa solo tiene sitio para nueve filas: la decima pisaba
+    // la barra de los botones, logs/rend-t8) ni VALORES POR DEFECTO, porque rehace la pagina del menu principal. Dice
+    // "(AL REINICIAR)" en SI si el juego arranco sin el trabajador ("ps2x:multinucleo_en_uso"), como DIBUJO DE LOS
+    // GRAFICOS en PANTALLA PC; con el, SI y NO cuentan desde el siguiente fotograma de la carrera.
     constexpr const char *kTrozoGraficosPc = "graficos-pc";
     constexpr const char *kPaginaGraficosPc = R"lua(
 return function(fila, T, onoff, lista, G, rehacer, pausa)
@@ -6560,6 +7466,11 @@ return function(fila, T, onoff, lista, G, rehacer, pausa)
     T("Hasta d\195\179nde se ven gradas, \195\161rboles y carteles: como en PS2, 1,5 veces m\195\161s lejos o el doble.",
       "How far stands, trees and boards are drawn: as on PS2, 1.5 times as far or twice as far."))
   if pausa then return end
+  local si = T("S\195\141", "ON")
+  if G("ps2x:multinucleo_en_uso") ~= 1 then si = si .. T(" (AL REINICIAR)", " (ON RESTART)") end
+  fila("multinucleo", T("PROCESADOR MULTIN\195\154CLEO", "MULTI-CORE PROCESSING"), {{T("NO", "OFF"), 0}, {si, 1}},
+    T("Reparte la carrera entre varios n\195\186cleos: m\195\161s fluida en procesadores con pocos n\195\186cleos o lentos. Si el juego arranc\195\179 con NO, S\195\141 se aplica al reiniciar.",
+      "Splits the race across several cores: smoother on processors with few or slow cores. If the game started with OFF, ON applies on restart."))
   local aplicar = T("APLICAR", "APPLY")
   local defecto = ClassConfigMenuToggleItem()
   defecto.mTitle = T("VALORES POR DEFECTO", "DEFAULT VALUES")
@@ -7341,6 +8252,10 @@ end
         {
             resultado = PS2OptionsMenu::gameGsInUse() == "gpu" ? 1.0f : 0.0f;
         }
+        else if (clave == "multinucleo_en_uso") // rendimiento-multinucleo T8: el trabajador existe (se crea al arrancar)
+        {
+            resultado = ps2Vif1AsyncWorkerCreated() ? 1.0f : 0.0f;
+        }
         else if (clave == "recordar")
         {
             g_fotoPantallaPc.clear();
@@ -7665,6 +8580,9 @@ end
         else if (clave == "guardar")
         {
             resultado = PS2OptionsMenu::saveGameOptions() ? 1.0f : 0.0f;
+        }
+        else if (controles::puente(clave, conValor, valor, hay, resultado)) // controles-en-pausa S6
+        {
         }
         else if (puenteVueltas(rdram, clave, conValor, valor, hay, resultado))
         {
@@ -8403,6 +9321,8 @@ end
         instalarChivato(runtime, kFinDmaGif, trazarFinDmaGif, g_finDmaGifOriginal);
         instalarChivato(runtime, kHabilitarDmacI, trazarHabilitarDmacI, g_habilitarDmacIOriginal);
         instalarChivato(runtime, kDeshabilitarDmacI, trazarDeshabilitarDmacI, g_deshabilitarDmacIOriginal);
+        instalarSondaP0(runtime);
+        instalarSondaSolape(runtime);
         instalarChivato(runtime, kProgresoCarga, trazarProgresoCarga, g_progresoCargaOriginal);
         instalarChivato(runtime, kMaquinaCarga, maquinaCarga, g_maquinaCargaOriginal);
         instalarChivato(runtime, kQuitarPantallaCarga, quitarPantallaCarga, g_quitarPantallaCargaOriginal);
@@ -8452,7 +9372,10 @@ end
             const char *valor = std::getenv("F1_VBLANK_ELASTICO");
             const long us = valor != nullptr ? std::atol(valor) : 1L;
             if (us > 0)
+            {
                 instalarChivato(runtime, kWaitSema, trazarWaitSema, g_waitSemaOriginal);
+                instalarChivato(runtime, kSinEsperarVblank, trazarSinEsperarVblank, g_sinEsperarVblankOriginal);
+            }
             std::cout << "[f1-06] VBLANK elastico: " << (us > 0 ? "si" : "no") << std::endl;
         }
         instalarChivato(runtime, kResultadoVisibilidad, trazarResultadoVisibilidad, g_resultadoVisibilidadOriginal);
@@ -8505,6 +9428,7 @@ end
         instalarChivato(runtime, kPasosCarrera, pasosCarrera, g_pasosCarreraOriginal);
         instalarChivato(runtime, kEfectosVelocidad, efectosVelocidad, g_efectosVelocidadOriginal);
         instalarChivato(runtime, kAnimacionPiloto, animacionPiloto, g_animacionPilotoOriginal);
+        instalarChivato(runtime, kTemblorCabina, temblorCabina, g_temblorCabinaOriginal);
         if (const char *valor = std::getenv("F1_AZAR_ANFITRION"); valor == nullptr || std::atoi(valor) == 0)
             instalarChivato(runtime, kRandJuego, randJuego, g_randJuegoOriginal);
         std::cout << "[f1-06:azar] rand() " << (g_randJuegoOriginal ? "del juego" : "de la biblioteca del runtime")

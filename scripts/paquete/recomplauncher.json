@@ -129,6 +129,16 @@
       "defaults": { "distancia_circuito": "100" }
     },
     {
+      "id": "multinucleo",
+      "label": "Multi-core processing",
+      "help": "Splits the race across several processor cores: smoother on processors with few or slow cores, such as laptops and handheld PCs. Off runs it all on one core, as in earlier versions.",
+      "choices": [
+        { "label": "Off", "set": { "multinucleo": "0" } },
+        { "label": "On", "set": { "multinucleo": "1" } }
+      ],
+      "defaults": { "multinucleo": "1" }
+    },
+    {
       "id": "mostrar_fps",
       "label": "FPS counter",
       "help": "Shows the frames per second in the top right corner of the game.",
@@ -141,14 +151,14 @@
     {
       "id": "controles",
       "label": "Driving controls",
-      "help": "Which buttons accelerate, brake and change gear while driving; replays, photo mode and menus keep their usual buttons. Each action can also be changed one by one in the game: OPTIONS > PC OPTIONS > PC CONTROLS.",
+      "help": "Which buttons accelerate, brake, change gear, look behind and change the camera while driving; replays, photo mode and menus keep their usual buttons. Each action can also be changed one by one in the game: OPTIONS > PC OPTIONS > PC CONTROLS, or OPTIONS > PC CONTROLS in the race's pause menu.",
       "choices": [
-        { "label": "Original: X/Square accelerate and brake, R2/L2 gears", "set": { "boton_acelerar": "cruz", "boton_frenar": "cuadrado", "boton_subir_marcha": "r2", "boton_bajar_marcha": "l2", "boton_mirar_atras": "r1" } },
-        { "label": "Triggers: R2/L2 accelerate and brake, X/Square gears", "set": { "boton_acelerar": "r2", "boton_frenar": "l2", "boton_subir_marcha": "cruz", "boton_bajar_marcha": "cuadrado", "boton_mirar_atras": "r1" } },
-        { "label": "Triggers: R2/L2 accelerate and brake, R1/L1 gears, Circle looks behind", "set": { "boton_acelerar": "r2", "boton_frenar": "l2", "boton_subir_marcha": "r1", "boton_bajar_marcha": "l1", "boton_mirar_atras": "circulo" } },
-        { "label": "Triggers: R2/L2 accelerate and brake, Square/X gears, Triangle looks behind (R1 changes the camera)", "set": { "boton_acelerar": "r2", "boton_frenar": "l2", "boton_subir_marcha": "cuadrado", "boton_bajar_marcha": "cruz", "boton_mirar_atras": "triangulo" } }
+        { "label": "Original: X/Square accelerate and brake, R2/L2 gears", "set": { "boton_acelerar": "cruz", "boton_frenar": "cuadrado", "boton_subir_marcha": "r2", "boton_bajar_marcha": "l2", "boton_mirar_atras": "r1", "boton_camara": "triangulo" } },
+        { "label": "Triggers: R2/L2 accelerate and brake, X/Square gears", "set": { "boton_acelerar": "r2", "boton_frenar": "l2", "boton_subir_marcha": "cruz", "boton_bajar_marcha": "cuadrado", "boton_mirar_atras": "r1", "boton_camara": "triangulo" } },
+        { "label": "Triggers: R2/L2 accelerate and brake, R1/L1 gears, Circle looks behind", "set": { "boton_acelerar": "r2", "boton_frenar": "l2", "boton_subir_marcha": "r1", "boton_bajar_marcha": "l1", "boton_mirar_atras": "circulo", "boton_camara": "triangulo" } },
+        { "label": "Triggers: R2/L2 accelerate and brake, Square/X gears, Triangle looks behind (R1 changes the camera)", "set": { "boton_acelerar": "r2", "boton_frenar": "l2", "boton_subir_marcha": "cuadrado", "boton_bajar_marcha": "cruz", "boton_mirar_atras": "triangulo", "boton_camara": "r1" } }
       ],
-      "defaults": { "boton_acelerar": "cruz", "boton_frenar": "cuadrado", "boton_subir_marcha": "r2", "boton_bajar_marcha": "l2", "boton_mirar_atras": "r1" }
+      "defaults": { "boton_acelerar": "cruz", "boton_frenar": "cuadrado", "boton_subir_marcha": "r2", "boton_bajar_marcha": "l2", "boton_mirar_atras": "r1", "boton_camara": "triangulo" }
     }
   ],
   "looks": {

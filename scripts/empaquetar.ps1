@@ -33,9 +33,17 @@
 # instalador, ni en el repositorio publico) con identidad.txt (version, exe, fecha_pe, tam_imagen, pdb, guid, edad y
 # SHA-256 del .exe). Antes de tocar el paquete se comprueba que el PDB junto a -Exe es el de ese .exe (mismo GUID y
 # edad); si no, se para. scripts\simbolizar.ps1 busca ahi el PDB de los informes del vigilante de los jugadores.
+# Revision de datos personales (v1.3.0): con -Zip o -Instalador, al terminar se revisa lo que sale (el zip; del setup,
+# los archivos que lleva y el .exe del setup) con scripts\revisar-paquete.sh (Git Bash) y los patrones de
+# scripts\exportar-personales.txt; si algo casa, se para con el archivo y el patron (codigo de error). data\ no se
+# revisa. Git Bash se busca junto a git.exe (o en la variable F1_BASH).
 # Uso: powershell -NoProfile -ExecutionPolicy Bypass -File scripts\empaquetar.ps1 [-Iso 'ruta\juego.iso' |
 #        -Datos 'juego' | -SinDatos] [-Rehacer] [-Zip] [-Instalador] [-Destino 'dist\F1-06-portable']
 #        [-Exe 'build\runner-dev\ps2xRuntime\ps2EntryRunner.exe'] [-Nombre 'F1-06.exe'] [-Simbolos 'dist\simbolos']
+#        [-Fecha 'yyyy-MM-dd']
+# -Fecha (lanzamiento-1.3.0 T6): fecha de la version en LEEME.txt, README.txt, identidad.txt y el AppVersion del
+# instalador (por defecto, la de hoy). Sirve para empaquetar antes del dia de publicacion. Si no es una fecha
+# yyyy-MM-dd valida, se para antes de tocar nada (codigo de error).
 param(
     [string]$Iso = '',
     [string]$Datos = '',
@@ -46,7 +54,8 @@ param(
     [string]$Destino = 'dist\F1-06-portable',
     [string]$Exe = 'build\runner-dev\ps2xRuntime\ps2EntryRunner.exe',
     [string]$Nombre = 'F1-06.exe',
-    [string]$Simbolos = 'dist\simbolos'
+    [string]$Simbolos = 'dist\simbolos',
+    [string]$Fecha = ''
 )
 $ErrorActionPreference = 'Stop'
 $raiz = Split-Path -Parent $PSScriptRoot
@@ -55,7 +64,17 @@ Set-Location $raiz
 # lee CMake al compilar el .exe (linea [version] de la cabecera del registro; odd/tasks/fallos-con-log.md T3a).
 $version = (Get-Content -LiteralPath (Join-Path $PSScriptRoot 'paquete\version.txt') -TotalCount 1).Trim()
 if ($version -notmatch '^[0-9A-Za-z.+-]+$') { throw "scripts\paquete\version.txt no tiene una version valida: '$version'" }
-$fecha = Get-Date -Format 'yyyy-MM-dd'
+# El parametro -Fecha es la misma variable que $fecha (PowerShell no distingue mayusculas): vacio = hoy.
+if ($fecha) {
+    $valida = $fecha -match '^\d{4}-\d{2}-\d{2}$'
+    if ($valida) {
+        try { $null = [datetime]::ParseExact($fecha, 'yyyy-MM-dd', [Globalization.CultureInfo]::InvariantCulture) }
+        catch { $valida = $false }
+    }
+    if (-not $valida) { throw "-Fecha no es una fecha valida (yyyy-MM-dd): '$fecha'" }
+} else {
+    $fecha = Get-Date -Format 'yyyy-MM-dd'
+}
 if ($Iso -and $Datos) { throw 'Usa -Iso o -Datos, no los dos' }
 if ($SinDatos -and ($Iso -or $Datos)) { throw '-SinDatos no lleva -Iso ni -Datos' }
 if ($SinDatos -and -not $PSBoundParameters.ContainsKey('Destino')) { $Destino = 'dist\F1-06-publico' }
@@ -353,12 +372,13 @@ del juego en red no renombra nada. El instalador renombra datos\ a data\ en la c
   (cargas_rapidas = 1: las pantallas de carga acaban en cuanto el juego ha cargado; 0 = al ritmo de la
   consola), el campo de vision de las camaras de la carrera (fov = 0, el del juego; 5 a 30, ese tanto por
   ciento mas abierto), el detalle de los coches lejanos (detalle_coches = 1, como en la PS2; 0 reducido, 2 alto y
-  3 maximo), la distancia del escenario (distancia_circuito = 100, como en la PS2; 150 o 200 por ciento), la
-  dificultad de los rivales (dificultad_ia = 0, la del juego; 1 a 100, un punto entre
+  3 maximo), la distancia del escenario (distancia_circuito = 100, como en la PS2; 150 o 200 por ciento), el
+  procesador multinucleo (multinucleo = 1, de serie: en carrera, parte del trabajo va en otro nucleo; 0 = todo en
+  uno, como antes), la dificultad de los rivales (dificultad_ia = 0, la del juego; 1 a 100, un punto entre
   facil, 0, media, 50, y dificil, 100) y, para el juego en red, el puerto (red_puerto), la calidad de la imagen
   (red_calidad: baja, media o alta) y si acepta direcciones publicas (red_publicas), y el boton de cada accion de
-  conduccion (boton_acelerar, boton_frenar, boton_subir_marcha, boton_bajar_marcha y boton_mirar_atras: cruz,
-  cuadrado, circulo, l1, r1, l2, r2 o triangulo; con triangulo, la camara pasa al boton que la accion deja libre).
+  conduccion (boton_acelerar, boton_frenar, boton_subir_marcha, boton_bajar_marcha, boton_mirar_atras y
+  boton_camara: cruz, cuadrado, circulo, l1, r1, l2, r2 o triangulo).
   La contrasena del juego en red
   nunca se guarda. Cada opcion viene explicada dentro; borralo para volver a los valores por defecto. Lo mas comodo es
   cambiarlas desde el propio menu del juego (OPCIONES > OPCIONES PC: $graficosPc, PANTALLA PC, AJUSTES PC,
@@ -426,7 +446,12 @@ devuelve las de esa pagina a los valores de serie.
   funden a 150, 300, 450 o 1200 m segun el objeto), LEJOS (1,5 veces) o MUY LEJOS (el doble). Ambas se ven al
   momento, tambien en carrera. Cuanto mas detalle, mas trabajo para el procesador: en un PC de pruebas, en la
   salida con los 22 coches, ALTO cuesta un 16 %, LEJOS un 5 % y MUY LEJOS un 9 %, y $maximoFila baja a unos
-  25 fotogramas por segundo.
+  25 fotogramas por segundo. PROCESADOR MULTINUCLEO (MULTI-CORE PROCESSING), SI de serie: en carrera, el dibujo
+  de la consola (la VU1 y lo que manda a la grafica) va en otro nucleo a la vez que el resto del juego, como en
+  la PS2. En procesadores con pocos nucleos o lentos (portatiles, Steam Deck y otras consolas portatiles, Xeon
+  antiguos) la carrera va mucho mas fluida; en un PC potente no cambia nada (ya va a 50). La imagen y el juego son
+  los mismos. NO: todo en un nucleo, como en las versiones anteriores; pasar a NO cuenta desde la siguiente carrera, y
+  si el juego arranco con NO, SI dice AL REINICIAR y se aplica al reiniciar el juego. No esta en la pausa.
 - PANTALLA PC: forma de la imagen (automatica, 4:3, 16:9 o pixeles cuadrados), tamano de la ventana (los
   habituales que caben en tu escritorio; cuenta en modo ventana) y dibujo de los graficos (GPU o CPU: se aplica al
   reiniciar el juego, y el valor que aun no esta en uso lo dice con AL REINICIAR).
@@ -436,14 +461,19 @@ devuelve las de esa pagina a los valores de serie.
   menos y el arranque hasta la presentacion unos 15 s menos; los fundidos y los consejos se ven igual), campo de
   vision (NORMAL o de +5 % a +30 %: las camaras de la carrera, como la cabina, el morro o la persecucion, ven mas a
   los lados; el HUD y los menus no cambian) y tecla del modo foto.
-- CONTROLES PC: el boton de ACELERAR, FRENAR, SUBIR MARCHA, BAJAR MARCHA y MIRAR ATRAS, entre X, CUADRADO,
-  CIRCULO, L1, R1, L2 y R2 (de serie, los del juego original: X, CUADRADO, R2, L2 y R1). Si eliges un boton que ya
-  usa otra accion, se intercambian: nunca hay dos acciones en un boton. Solo cuenta mientras conduces; en la
+- CONTROLES PC: el boton de ACELERAR, FRENAR, SUBIR MARCHA, BAJAR MARCHA, MIRAR ATRAS y CAMARA, entre X,
+  CUADRADO, CIRCULO, TRIANGULO, L1, R1, L2 y R2 (de serie, los del juego original: X, CUADRADO, R2, L2, R1 y
+  TRIANGULO). Tambien esta en la pausa de la carrera (OPCIONES > CONTROLES PC). Para cambiar uno, X en la accion:
+  su boton se borra ("PULSA UN BOTON...") y el siguiente que pulses queda asignado; START o 5 segundos sin pulsar
+  dejan el de antes, y el boton pulsado no hace nada mas en el menu. Si otra accion lo tenia, esa vuelve a su boton
+  original si esta libre o, si no, al primero libre (X, CUADRADO, CIRCULO, TRIANGULO, L1, R1, L2, R2): nunca hay
+  dos acciones en un boton. Izquierda y derecha siguen pasando por los botones, con la misma regla. Los cambios de
+  esta pagina se guardan con ACEPTA (la ultima fila); TRIANGULO vuelve sin guardar. Solo cuenta mientras conduces; en la
   repeticion, el modo foto, la pausa y los menus los botones hacen lo de siempre. Acelerar y frenar conservan la
   presion del boton elegido: con los gatillos (RT y LT del mando de Xbox, que son R2 y L2) el acelerador y el freno
   son progresivos. La marcha atras sigue siendo mantener el freno con el coche parado. Es aparte de controls.ini
   (que dice que boton o tecla del PC es cada boton de la PS2). En RecompLauncher esta como "Driving controls", con
-  tres esquemas completos.
+  cuatro esquemas completos.
 - JUEGO EN RED PC: $anfitrionFila (APAGADO o ENCENDIDO), puerto, calidad de la imagen (baja, media o alta) y
   $publicasFila (NO o SI); ESTADO (apagado, esperando al invitado, invitado conectado o no se pudo empezar; su
   ayuda, abajo, da el motivo del fallo o la direccion del invitado conectado) y DIRECCION (la de este PC y el
@@ -593,8 +623,9 @@ Para usuarios avanzados
 -----------------------
 Variables de entorno (mandan sobre settings.ini): PS2X_TARJETAS=<carpeta> (tarjetas en otra carpeta),
 PS2X_ISO=<ruta> (jugar desde una ISO), PS2X_MODS=<carpeta> (mods de otra carpeta),
-PS2X_DETALLE_COCHES=<0 a 3> (detalle de los coches lejanos, como detalle_coches) y
-PS2X_DISTANCIA_CIRCUITO=<100, 150 o 200> (distancia del escenario, como distancia_circuito).
+PS2X_DETALLE_COCHES=<0 a 3> (detalle de los coches lejanos, como detalle_coches),
+PS2X_DISTANCIA_CIRCUITO=<100, 150 o 200> (distancia del escenario, como distancia_circuito) y
+PS2X_VIF1_ASINC=<0 o 1> (procesador multinucleo, como multinucleo; para pruebas).
 Juego en red: PS2X_RED_CLAVE=<contrasena> (la del anfitrion en vez de una al azar, o la que rellena el formulario
 del invitado), PS2X_RED_ESCUCHAR=<direccion> (el anfitrion solo escucha en esa direccion; 127.0.0.1 para probar
 en un solo PC sin que Windows pregunte por el cortafuegos), PS2X_RED_PUBLICAS=1 (el anfitrion acepta tambien
@@ -724,12 +755,13 @@ folder when updating.
   deuteranopia or tritanopia), the photo key, fast loading (cargas_rapidas = 1: the loading screens end as soon
   as the game has loaded; 0 = at the console's pace), the field of view of the race cameras (fov = 0, the game's;
   5 to 30, that percentage wider), the detail of distant cars (detalle_coches = 1, as on the PS2; 0 reduced,
-  2 high and 3 maximum), the scenery distance (distancia_circuito = 100, as on the PS2; 150 or 200 percent), the
-  opponents' difficulty (dificultad_ia = 0, the game's; 1 to 100, a point between easy, 0, medium, 50, and
+  2 high and 3 maximum), the scenery distance (distancia_circuito = 100, as on the PS2; 150 or 200 percent),
+  multi-core processing (multinucleo = 1, the default: in a race, part of the work runs on another core; 0 = all
+  on one, as before), the opponents' difficulty (dificultad_ia = 0, the game's; 1 to 100, a point between easy, 0, medium, 50, and
   hard, 100), for online play, the port (red_puerto), the picture quality (red_calidad: baja, media or alta)
   and whether it accepts public addresses (red_publicas), and the button for each driving action (boton_acelerar,
-  boton_frenar, boton_subir_marcha, boton_bajar_marcha and boton_mirar_atras: cruz, cuadrado, circulo, l1, r1, l2,
-  r2 or triangulo; with triangulo, the camera moves to the button that action leaves free). The online play password
+  boton_frenar, boton_subir_marcha, boton_bajar_marcha, boton_mirar_atras and boton_camara: cruz, cuadrado,
+  circulo, l1, r1, l2, r2 or triangulo). The online play password
   is never saved. Each option
   is explained inside (in Spanish); delete the file to go back to the default values. The easiest way is to
   change them from the game's own menu (OPTIONS > PC OPTIONS: PC GRAPHICS, PC DISPLAY, PC SETTINGS, PC CONTROLS
@@ -795,6 +827,12 @@ sets the options of that page back to their defaults.
   they fade out at 150, 300, 450 or 1200 m depending on the object), FAR (1.5 times) or VERY FAR (twice). Both
   show at once, also in the race. The more detail, the more work for the processor: on a test PC, at the start
   with the 22 cars, HIGH costs 16 %, FAR 5 % and VERY FAR 9 %, and MAXIMUM drops to about 25 frames per second.
+  MULTI-CORE PROCESSING (PROCESADOR MULTINUCLEO), ON by default: in a race, the console's drawing work (the VU1
+  and what it sends to the graphics card) runs on another core alongside the rest of the game, as on the PS2. On
+  processors with few or slow cores (laptops, Steam Deck and other handheld PCs, old Xeons) the race runs much
+  smoother; on a fast PC nothing changes (it already runs at 50). The picture and the game are the same. OFF:
+  everything on one core, as in earlier versions; switching to OFF counts from the next race, and if the game
+  started with OFF, ON says ON RESTART and applies when the game is restarted. It is not in the pause menu.
 - PC DISPLAY: picture shape (automatic, 4:3, 16:9 or square pixels), window size (the usual ones that fit on your
   desktop; it counts in windowed mode) and graphics renderer (GPU or CPU: it applies when the game is restarted,
   and the value not yet in use says so with ON RESTART).
@@ -804,13 +842,18 @@ sets the options of that page back to their defaults.
   presentation about 15 s less; the fades and the tips are shown the same), field of view (NORMAL or from +5 % to
   +30 %: the race cameras, such as the cockpit, the nose or the chase one, see more to the sides; the HUD and the
   menus do not change) and photo mode key.
-- PC CONTROLS: the button for ACCELERATE, BRAKE, GEAR UP, GEAR DOWN and LOOK BEHIND, among X, SQUARE, CIRCLE, L1,
-  R1, L2 and R2 (by default, the original game's: X, SQUARE, R2, L2 and R1). If you choose a button another action
-  already uses, the two swap: there are never two actions on one button. It only counts while driving; in replays,
+- PC CONTROLS: the button for ACCELERATE, BRAKE, GEAR UP, GEAR DOWN, LOOK BEHIND and CAMERA, among X, SQUARE,
+  CIRCLE, TRIANGLE, L1, R1, L2 and R2 (by default, the original game's: X, SQUARE, R2, L2, R1 and TRIANGLE). It is
+  also in the race pause (OPTIONS > PC CONTROLS). To change one, press X on the action: its button clears
+  ("PRESS A BUTTON...") and the next button you press is assigned; START or 5 seconds without a press keep the old
+  one, and the button you press does nothing else in the menu. If another action had it, that action goes back to
+  its original button if free or else to the first free one (X, SQUARE, CIRCLE, TRIANGLE, L1, R1, L2, R2): there
+  are never two actions on one button. Left and right still go through the buttons, with the same rule. Changes
+  on this page are saved with CONFIRM (the last row); Triangle goes back without saving. It only counts while driving; in replays,
   photo mode, the pause and the menus the buttons do what they always do. Accelerate and brake keep the pressure of
   the chosen button: with the triggers (RT and LT on an Xbox controller, which are R2 and L2) throttle and brake
   are progressive. Reverse is still holding the brake with the car stopped. It is separate from controls.ini (which
-  says which PC button or key is each PS2 button). In RecompLauncher it is "Driving controls", with three complete
+  says which PC button or key is each PS2 button). In RecompLauncher it is "Driving controls", with four complete
   layouts.
 - PC NETPLAY: HOST (OFF or ON), port, picture quality (low, medium or high) and PUBLIC ADDRESSES (NO or YES);
   STATE (off, waiting for the guest, guest connected or could not start; its help, below, gives the reason for
@@ -960,8 +1003,9 @@ For advanced users
 ------------------
 Environment variables (they override settings.ini): PS2X_TARJETAS=<folder> (memory cards in another folder),
 PS2X_ISO=<path> (play from an ISO), PS2X_MODS=<folder> (mods from another folder),
-PS2X_DETALLE_COCHES=<0 to 3> (detail of distant cars, like detalle_coches) and
-PS2X_DISTANCIA_CIRCUITO=<100, 150 or 200> (scenery distance, like distancia_circuito).
+PS2X_DETALLE_COCHES=<0 to 3> (detail of distant cars, like detalle_coches),
+PS2X_DISTANCIA_CIRCUITO=<100, 150 or 200> (scenery distance, like distancia_circuito) and
+PS2X_VIF1_ASINC=<0 or 1> (multi-core processing, like multinucleo; for tests).
 Online play: PS2X_RED_CLAVE=<password> (the host's instead of a random one, or the one that fills in the guest's
 form), PS2X_RED_ESCUCHAR=<address> (the host only listens on that address; 127.0.0.1 to test on a single PC
 without Windows asking about the firewall), PS2X_RED_PUBLICAS=1 (the host also accepts public addresses). From
@@ -1080,4 +1124,53 @@ if ($Instalador) {
     Write-Host ("Instalador en {0:N0} s:" -f $segundos)
     Get-ChildItem $salida -File | Where-Object { $_.Name -like 'F1-06-Setup*' } |
         ForEach-Object { Write-Host ("  {0} ({1:N0} bytes)" -f $_.Name, $_.Length) }
+}
+
+# Datos personales: nada de lo que sale (zip y setup) puede llevarlos (ver la cabecera). Del setup se revisa lo que
+# mete (los archivos del paquete, sin portable.txt ni data\, copiados aparte) y su .exe; los .bin son data\.
+if ($Zip -or $Instalador) {
+    $bash = $env:F1_BASH
+    if (-not $bash) {
+        $git = Get-Command git.exe -ErrorAction SilentlyContinue
+        if ($git) {
+            $gitRaiz = Split-Path -Parent (Split-Path -Parent (Split-Path -Parent ((& git.exe --exec-path).Trim())))
+            $bash = Join-Path $gitRaiz 'bin\bash.exe'
+        }
+    }
+    if (-not $bash -or -not (Test-Path -LiteralPath $bash)) {
+        throw 'Falta Git Bash (bin\bash.exe junto a git.exe, o la variable F1_BASH): hace falta para revisar el paquete'
+    }
+    $revisar = @()
+    $copiaSetup = $null
+    if ($Zip) { $revisar += $rutaZip }
+    if ($Instalador) {
+        $copiaSetup = Join-Path ([IO.Path]::GetTempPath()) ('F1-06-revision-' + [guid]::NewGuid().ToString('N'))
+        $contenidoSetup = Join-Path $copiaSetup 'F1-06'
+        foreach ($a in $archivosPaquete) {
+            $relativa = $a.FullName.Substring($carpeta.Length + 1)
+            if ($relativa -eq 'portable.txt' -or $relativa -like 'data\*') { continue }
+            $destinoCopia = Join-Path $contenidoSetup $relativa
+            New-Item -ItemType Directory -Path (Split-Path -Parent $destinoCopia) -Force | Out-Null
+            Copy-Item -LiteralPath $a.FullName -Destination $destinoCopia
+        }
+        $revisar += $contenidoSetup
+        $revisar += @(Get-ChildItem $salida -File -Filter 'F1-06-Setup*.exe' | ForEach-Object FullName)
+    }
+    try {
+        $segundos = Medir {
+            # Todo por la salida normal (2>&1 dentro de bash): PowerShell 5 con -ErrorAction Stop pararia en el primer
+            # aviso de stderr sin dejar ver el resumen.
+            & $bash -c 'bash "$0" "$@" 2>&1' (Join-Path $PSScriptRoot 'revisar-paquete.sh').Replace('\', '/') `
+                @($revisar | ForEach-Object { $_.Replace('\', '/') }) | Out-Host
+            $script:codigoRevision = $LASTEXITCODE
+        }
+    } finally {
+        if ($copiaSetup) { Remove-Item -LiteralPath $copiaSetup -Recurse -Force -ErrorAction SilentlyContinue }
+    }
+    if ($script:codigoRevision -ne 0) {
+        throw ("El paquete lleva datos personales (arriba, el archivo y el patron de cada uno; revisar-paquete.sh, " +
+            "codigo $($script:codigoRevision)): no lo publiques. Si es de terceros, anade un permitido: a " +
+            "scripts\exportar-personales.txt")
+    }
+    Write-Host ("Revision de datos personales en {0:N0} s: limpio" -f $segundos)
 }

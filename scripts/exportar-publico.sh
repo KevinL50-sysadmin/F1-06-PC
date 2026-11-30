@@ -59,7 +59,7 @@ revisados=(
     docs/lanzamiento/img/v112-monaco-ferrari-horquilla-x4.png docs/lanzamiento/img/v112-menu-pc-graphics.png
     scripts/ab_ciclos.py scripts/ab_diagnostico.py scripts/ab_resumen.py scripts/bft_decodificar.py
     scripts/buscar_valor.py scripts/capturar-ventana.ps1 scripts/carrera-directa.ps1 scripts/cazar-cuelgue.ps1
-    scripts/comparar_partidas.py scripts/comprobar-recomplauncher.py scripts/iop-t3-correr.ps1
+    scripts/comparar_partidas.py scripts/comprobar-recomplauncher.py scripts/datos-personales.sh scripts/iop-t3-correr.ps1
     scripts/paquete/recomplauncher.json scripts/paquete/version.txt docs/recomplauncher/developer-docs.md
     scripts/desfase-lineas.ps1 scripts/ee_xref.py scripts/elf_ps2.py
     scripts/empaquetar.ps1 scripts/entradas_datos.py scripts/explorar.ps1 scripts/exportar-publico.sh
@@ -68,8 +68,10 @@ revisados=(
     scripts/iso_ps2.py scripts/jit_desensamblar.py scripts/jit_mapa.py scripts/leer-consola.ps1 scripts/lua50_ram.py
     scripts/lua_volcados.py scripts/medir-carrera.ps1 scripts/medir-menus.ps1 scripts/mips_dis.py scripts/mosaico.ps1
     scripts/obtener-parallel-gs.ps1 scripts/pct_decodificar.py scripts/perfil.cpp scripts/pgs-reproducir.ps1
-    scripts/pila.cpp scripts/probar-circuitos.ps1 scripts/probar-modo.ps1
+    scripts/pila.cpp scripts/probar-circuitos.ps1 scripts/probar-modo.ps1 scripts/revisar-paquete.sh
     scripts/probar-controles.cpp scripts/probar-controles.sh scripts/probar-red.ps1 scripts/prueba_ipu.cpp scripts/prueba_tablas_gs.cpp scripts/prueba_vu1.cmd
+    scripts/probar-contextos.cpp scripts/probar-contextos.sh scripts/prueba_sonda_p0.cpp scripts/prueba_sonda_solape.cpp
+    scripts/prueba_vblank_elastico.cpp
     scripts/prueba_vu1.cpp scripts/recortar.ps1 scripts/simbolizar.ps1 scripts/tanda-tarjeta.ps1 scripts/teclas.ps1 scripts/vu_dis.py
     scripts/wav_chasquidos.py scripts/wav_comparar.py scripts/wav_niveles.py scripts/wav_recortar.py
     scripts/wav_vs_pss.py
@@ -84,34 +86,10 @@ no_valida() {
     echo "Exportacion NO valida. dist/F1-06-PC no se ha tocado." >&2
     exit 1
 }
-# leer_lista <archivo> <prefijo>...: deja en $lineas las lineas que cuentan (sin CR ni espacios al principio y al final;
-# sin # ni en blanco) y en $numeros su numero de linea. Formato comun de las dos listas: una linea que empieza por una
-# palabra en minusculas seguida de ": " lleva un prefijo, que tiene que ser uno de los dados (una unidad como "J:" no
-# es un prefijo). Cualquier espacio en blanco tras "prefijo:" (tab incluido) se deja como ": ", para que un tab no
-# convierta la linea en un patron literal que nunca casa. Falla si el archivo no existe o si una linea lleva un prefijo
-# desconocido.
-leer_lista() {
-    local archivo=$1 linea=0 l p conocido
-    shift
-    lineas=()
-    numeros=()
-    [ -f "$raiz/$archivo" ] || no_valida "falta $archivo (lista privada que no se exporta; hace falta para exportar)."
-    while IFS= read -r l || [ -n "$l" ]; do
-        linea=$((linea + 1))
-        l="${l%$'\r'}"
-        l="${l#"${l%%[![:space:]]*}"}"
-        l="${l%"${l##*[![:space:]]}"}"
-        case "$l" in "" | "#"*) continue ;; esac
-        if [[ $l =~ ^([a-z]+):[[:space:]]+(.*)$ ]]; then
-            l="${BASH_REMATCH[1]}: ${BASH_REMATCH[2]}"
-            conocido=0
-            for p in "$@"; do [ "${BASH_REMATCH[1]}" != "$p" ] || conocido=1; done
-            [ "$conocido" = 1 ] || no_valida "prefijo desconocido \"${BASH_REMATCH[1]}:\" en $archivo, linea $linea."
-        fi
-        lineas+=("$l")
-        numeros+=("$linea")
-    done < "$raiz/$archivo"
-}
+# Lectura de las listas y busqueda de datos personales: comun con scripts/revisar-paquete.sh (el paquete).
+[ -f "$raiz/scripts/datos-personales.sh" ] || no_valida "falta scripts/datos-personales.sh"
+# shellcheck source=scripts/datos-personales.sh
+source "$raiz/scripts/datos-personales.sh"
 # sin_barra <ruta>: deja en $ruta la ruta sin "/" al final si no lleva comodines (* ? [): "carpeta/" cubre lo mismo que "carpeta".
 sin_barra() {
     ruta=$1
@@ -128,13 +106,6 @@ lista_personales=scripts/exportar-personales.txt
 privados_rutas=("$lista_privados" "$lista_personales")
 excluidas_privadas=("$lista_privados" "$lista_personales")
 notas=""
-# grep sale con 2 si el patron no vale: no se puede tomar por "sin coincidencias".
-patron_valido() { local r=0; printf '' | grep -E -e "$1" || r=$?; [ "$r" -le 1 ]; }
-# valor <linea> <prefijo>: lo que va tras "<prefijo>:", sin espacios delante; vacio no vale.
-valor() {
-    v="${1#"$2":}"; v="${v#"${v%%[![:space:]]*}"}"
-    [ -n "$v" ] || no_valida "\"$2:\" sin valor en $3, linea $4."
-}
 leer_lista "$lista_privados" excluida nota
 [ "${#lineas[@]}" -gt 0 ] || no_valida "$lista_privados no tiene ninguna ruta."
 for i in "${!lineas[@]}"; do
@@ -160,42 +131,8 @@ coincide() {
     [[ $1 == $2 || $1 == $2/* ]]
 }
 
-# Datos personales (scripts/exportar-personales.txt), sin distinguir mayusculas: una ERE por linea para texto, UTF-16 y
-# binarios, "texto: <ERE>" solo para texto y UTF-16, "binario: <ERE>" solo para binarios y "permitido: <ERE>" lo que se
-# borra de las lineas de texto antes de buscar (enlaces y perfiles publicos). Un patron no valido para grep -E (o para
-# sed -E, los permitidos) hace fallar la exportacion. Con -i no siempre se igualan mayusculas fuera del ASCII: una
-# letra acentuada se escribe alli en las dos formas (en los binarios se busca byte a byte: el texto debe ir en UTF-8).
-personales=""
-personales_binario=""
-permitidos=""
-sep=$'\001'
-leer_lista "$lista_personales" texto binario permitido
-for i in "${!lineas[@]}"; do
-    l="${lineas[$i]}"
-    tipo=ambos
-    case "$l" in
-        "texto: "* | texto:) tipo=texto; valor "$l" texto "$lista_personales" "${numeros[$i]}"; l="$v" ;;
-        "binario: "* | binario:) tipo=binario; valor "$l" binario "$lista_personales" "${numeros[$i]}"; l="$v" ;;
-        "permitido: "* | permitido:)
-            tipo=permitido; valor "$l" permitido "$lista_personales" "${numeros[$i]}"; l="$v" ;;
-    esac
-    if [ "$tipo" = permitido ]; then
-        case "$l" in *"$sep"*) no_valida "patron no valido para sed -E en $lista_personales, linea ${numeros[$i]}." ;; esac
-        printf '' | sed -E "s$sep$l$sep${sep}gI" 2>/dev/null \
-            || no_valida "patron no valido para sed -E en $lista_personales, linea ${numeros[$i]}."
-        permitidos+="s$sep$l$sep${sep}gI;"
-        continue
-    fi
-    patron_valido "($l)" 2>/dev/null \
-        || no_valida "patron no valido para grep -E en $lista_personales, linea ${numeros[$i]}."
-    [ "$tipo" = binario ] || personales+="${personales:+|}($l)"
-    [ "$tipo" = texto ] || personales_binario+="${personales_binario:+|}($l)"
-done
-[ -n "$personales" ] || no_valida "$lista_personales no tiene ningun patron para texto."
-[ -n "$personales_binario" ] || no_valida "$lista_personales no tiene ningun patron para binarios."
-for p in "$personales" "$personales_binario"; do
-    patron_valido "$p" || no_valida "patron de datos personales no valido"
-done
+# Datos personales (scripts/exportar-personales.txt): formato y busqueda en scripts/datos-personales.sh.
+leer_personales "$lista_personales"
 
 # Deja en $clase si un archivo del repositorio es publico, privado, sin revisar (en una carpeta publicada pero en
 # ninguna lista) o queda fuera sin mas (el resto del repositorio).
@@ -299,46 +236,8 @@ if [ -e tools ]; then
     [ -z "$otras_tools" ] || fallo "ruta excluida presente en tools/:"$'\n'"$otras_tools"
 fi
 
-# Datos personales, con los patrones leidos al principio.
-buscar_personales() { sed -E "$permitidos" | grep -i -E "$personales"; }
-# grep_personales <salida> <grep...>: deja las lineas en <salida>; un 2 de grep (no pudo leer) es un fallo, no "limpio".
-grep_personales() {
-    local salida=$1 r=0
-    shift
-    "$@" > "$salida" || r=$?
-    [ "$r" -le 1 ] || fallo "grep no pudo buscar datos personales (codigo $r): ${*: -1}"
-}
-
-grep_personales "$temporal/coinciden" grep -r -I -n -i -E "$personales" .
-coincidencias="$(buscar_personales < "$temporal/coinciden" || true)"
-if [ -n "$coincidencias" ]; then
-    fallo "datos personales en archivos de texto:"
-    echo "$coincidencias" >&2
-fi
-# Los que grep toma por binarios: texto en UTF-16 (con o sin BOM, .ps1/.iss/.rc guardados asi) o binarios de verdad.
-while IFS= read -r -d '' archivo; do
-    [ -s "$archivo" ] || continue
-    bom="$(head -c 2 "$archivo" | od -An -tx1 | tr -d ' \n')"
-    case "$bom" in
-        fffe | feff) codificacion=UTF-16 ;;
-        *) codificacion=UTF-16LE ;;
-    esac
-    if iconv -f "$codificacion" -t UTF-8 "$archivo" > "$temporal/texto" 2>/dev/null && grep -I -q . "$temporal/texto"; then
-        grep_personales "$temporal/coinciden" grep -n -i -E "$personales" "$temporal/texto"
-        coincidencias="$(buscar_personales < "$temporal/coinciden" || true)"
-        if [ -n "$coincidencias" ]; then
-            fallo "datos personales en texto UTF-16: $archivo"
-            echo "$coincidencias" >&2
-        fi
-    else
-        grep_personales "$temporal/coinciden" grep -a -c -i -E "$personales_binario" "$archivo"
-        tr -d '\000' < "$archivo" > "$temporal/sin-nul"
-        grep_personales "$temporal/coinciden-sin-nul" grep -a -c -i -E "$personales_binario" "$temporal/sin-nul"
-        if [ "$(cat "$temporal/coinciden")" != 0 ] || [ "$(cat "$temporal/coinciden-sin-nul")" != 0 ]; then
-            fallo "datos personales en binario: $archivo"
-        fi
-    fi
-done < <(grep -r -I -L -Z . . || true)
+# Datos personales, con los patrones leidos al principio (texto, UTF-16 y binarios).
+revisar_personales
 
 grandes="$(find . -type f -size +5242880c -print)"
 [ -z "$grandes" ] || fallo "archivos de mas de 5 MB:"$'\n'"$grandes"

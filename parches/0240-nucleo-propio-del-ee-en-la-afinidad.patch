@@ -1,0 +1,255 @@
+diff --git a/ps2xRuntime/include/runtime/ps2_ab.h b/ps2xRuntime/include/runtime/ps2_ab.h
+index 05d57ef..5c624c8 100644
+--- a/ps2xRuntime/include/runtime/ps2_ab.h
++++ b/ps2xRuntime/include/runtime/ps2_ab.h
+@@ -4,6 +4,7 @@
+ #include <chrono>
+ #include <cstddef>
+ #include <cstdint>
++#include <vector>
+ 
+ // A/B switch for performance work. Optimized paths that keep their previous implementation check it: 0 runs the
+ // current code, 1 the previous one (GS: drawing on the EE thread with the reference rasterizer), 2 the GS without its
+@@ -111,10 +112,29 @@ void ps2GsGifStatsText(char *text, size_t size);
+ extern std::atomic<uint64_t> g_ps2DisplayFlips; // DISPFB1/2 writes that changed the buffer shown (patch 0106)
+ 
+ // Called by the EE thread (patch 0069): own = true keeps it on a performance core of its own (both of its
+-// hyper-threads) and every other thread of the process off that core, with 7 cores or more; false undoes it (the EE
+-// thread on every performance core). Returns the core index used, or -1.
++// hyper-threads) and every other thread of the process off that core; false undoes it (the EE thread on every
++// performance core). Returns the core index used, or -1. Patch 0240 (rendimiento-multinucleo T3): the core is chosen
++// by ps2EeOwnCoreChoice, among the cores of the process affinity, from 4 cores there (before: 7 cores of the whole
++// system, and a core outside the affinity could be chosen).
+ int ps2EeOwnCore(bool own);
+ 
++// Patch 0240: one CPU set (SYSTEM_CPU_SET_INFORMATION): id, core index, efficiency class, logical processor, group.
++struct Ps2CpuSet
++{
++    unsigned long id;
++    uint8_t core;
++    uint8_t efficiencyClass;
++    uint8_t logical;
++    uint16_t group;
++};
++constexpr unsigned kPs2EeOwnCoreMinCores = 4u; // in the affinity: the EE's core and 3 for the rest
++// The EE thread's own core: only the sets of group 0 whose logical processor is in affinityMask count (sets of other
++// groups go to others), and the best efficiency class among them. The core of currentLogical if it has that class and
++// is not core 0 (where most interrupts go); otherwise the last core of that class. mine: its sets; others: every
++// other set that counts. With fewer than kPs2EeOwnCoreMinCores cores there, -1 and both lists empty.
++int ps2EeOwnCoreChoice(const Ps2CpuSet *sets, size_t count, uint64_t affinityMask, uint8_t currentLogical,
++                       std::vector<unsigned long> &mine, std::vector<unsigned long> &others);
++
+ // Patch 0225 (T3 of 1.1.3): spin-then-sleep waits that last a time instead of a number of PAUSE instructions. PAUSE
+ // takes 34 ns on this PC's P cores, 16 ns on its E cores and ~3 ns on Sandy Bridge (logs/rend-t1/pausa.txt), so the
+ // waits that counted pauses (GS GIF worker 4000, GIF sync and room 2000, IOP hand-off 256) lasted ~10 times less on an
+diff --git a/ps2xRuntime/src/lib/gs/gs_threaded_backend.cpp b/ps2xRuntime/src/lib/gs/gs_threaded_backend.cpp
+index 45bf291..c25bf95 100644
+--- a/ps2xRuntime/src/lib/gs/gs_threaded_backend.cpp
++++ b/ps2xRuntime/src/lib/gs/gs_threaded_backend.cpp
+@@ -25,6 +25,43 @@ namespace
+     std::atomic<int> s_eeOwnCore{-1};
+ }
+ 
++int ps2EeOwnCoreChoice(const Ps2CpuSet *sets, size_t count, uint64_t affinityMask, uint8_t currentLogical,
++                       std::vector<unsigned long> &mine, std::vector<unsigned long> &others)
++{
++    mine.clear();
++    others.clear();
++    const auto counts = [&](const Ps2CpuSet &s) { return s.group == 0u && s.logical < 64u && ((affinityMask >> s.logical) & 1u) != 0u; };
++    uint8_t seen[256] = {};
++    unsigned cores = 0u;
++    int best = -1;
++    for (size_t i = 0u; i < count; ++i)
++        if (counts(sets[i]))
++        {
++            if (seen[sets[i].core]++ == 0u)
++                ++cores;
++            best = std::max(best, static_cast<int>(sets[i].efficiencyClass));
++        }
++    if (cores < kPs2EeOwnCoreMinCores)
++        return -1;
++    int core = -1;
++    for (size_t i = 0u; i < count; ++i)
++        if (counts(sets[i]) && sets[i].logical == currentLogical && sets[i].efficiencyClass == best && sets[i].core != 0u)
++            core = sets[i].core;
++    for (size_t i = count; core < 0 && i-- > 0u;)
++        if (counts(sets[i]) && sets[i].efficiencyClass == best)
++            core = sets[i].core;
++    if (core < 0)
++        return -1;
++    for (size_t i = 0u; i < count; ++i)
++    {
++        if (counts(sets[i]) && sets[i].core == core)
++            mine.push_back(sets[i].id);
++        else if (counts(sets[i]) || sets[i].group != 0u)
++            others.push_back(sets[i].id);
++    }
++    return core;
++}
++
+ #if defined(_WIN32)
+ extern "C"
+ {
+@@ -39,6 +76,8 @@ extern "C"
+                                                              unsigned long length);
+     __declspec(dllimport) int __stdcall SetProcessDefaultCpuSets(void *process, const unsigned long *ids,
+                                                                  unsigned long count);
++    __declspec(dllimport) int __stdcall GetProcessAffinityMask(void *process, unsigned long long *processMask,
++                                                               unsigned long long *systemMask);
+ }
+ 
+ namespace
+@@ -51,9 +90,10 @@ namespace
+         unsigned long performanceCount = 0u;
+         unsigned long efficiencyIds[256] = {};  // ... and of the others
+         unsigned long efficiencyCount = 0u;
+-        unsigned long allIds[256] = {}; // every CPU set: id, core index and class
++        unsigned long allIds[256] = {}; // every CPU set: id, core index and class (and, patch 0240, as Ps2CpuSet)
+         uint8_t allCore[256] = {};
+         uint8_t allClass[256] = {};
++        Ps2CpuSet allSets[256] = {};
+         unsigned long allCount = 0u;
+         uint8_t coreOf[256] = {}; // CoreIndex by logical processor (group 0)
+         bool hybrid = false;
+@@ -94,6 +134,7 @@ namespace
+                             c.allIds[c.allCount] = id;
+                             c.allCore[c.allCount] = core;
+                             c.allClass[c.allCount] = cls;
++                            c.allSets[c.allCount] = Ps2CpuSet{id, core, cls, logical, group};
+                             ++c.allCount;
+                         }
+                         c.best = std::max(c.best, cls);
+@@ -161,41 +202,22 @@ int ps2EeOwnCore(bool own)
+             SetThreadSelectedCpuSets(GetCurrentThread(), nullptr, 0u);
+         return -1;
+     }
+-    // Only with enough cores for the EE thread, the GS thread and its four band workers on cores of their own.
+-    uint8_t seen[256] = {};
+-    unsigned cores = 0u;
+-    for (unsigned long i = 0u; i < c.allCount; ++i)
+-        if (seen[c.allCore[i]]++ == 0u)
+-            ++cores;
+-    if (cores < 7u)
+-        return -1;
+-    // The core the EE thread is on, if it is a performance one other than core 0 (where most interrupts go);
+-    // otherwise the last performance core.
+-    int core = -1;
+-    const uint8_t logical = static_cast<uint8_t>(GetCurrentProcessorNumber() & 255u);
+-    if (c.efficiency[logical] == c.best && c.coreOf[logical] != 0u)
+-        core = c.coreOf[logical];
+-    for (unsigned long i = 0u; core < 0 && i < c.allCount; ++i)
+-        if (c.allClass[c.allCount - 1u - i] == c.best)
+-            core = c.allCore[c.allCount - 1u - i];
++    // Patch 0240: among the cores of the process affinity (the deck profile of rendimiento-multinucleo, 0xFF, could
++    // get core 14, outside it), from 4 cores there (a Steam Deck has 4; before: 7 of the whole system, for the GS
++    // thread and its four band workers of the CPU GS on cores of their own).
++    unsigned long long processMask = 0u, systemMask = 0u;
++    if (GetProcessAffinityMask(GetCurrentProcess(), &processMask, &systemMask) == 0 || processMask == 0u)
++        processMask = ~0ull;
++    std::vector<unsigned long> mine, others;
++    const int core = ps2EeOwnCoreChoice(c.allSets, c.allCount, processMask,
++                                        static_cast<uint8_t>(GetCurrentProcessorNumber() & 255u), mine, others);
+     if (core < 0)
+         return -1;
+     // The EE thread on both hyper-threads of that core (it may move between them, nobody else of the process uses
+     // them), everything else of the process off it.
+-    unsigned long mine[8];
+-    unsigned long mineCount = 0u;
+-    unsigned long others[256];
+-    unsigned long count = 0u;
+-    for (unsigned long i = 0u; i < c.allCount; ++i)
+-    {
+-        if (static_cast<int>(c.allCore[i]) != core)
+-            others[count++] = c.allIds[i];
+-        else if (mineCount < 8u)
+-            mine[mineCount++] = c.allIds[i];
+-    }
+     s_eeOwnCore.store(core, std::memory_order_relaxed);
+-    SetProcessDefaultCpuSets(GetCurrentProcess(), others, count);
+-    SetThreadSelectedCpuSets(GetCurrentThread(), mine, mineCount);
++    SetProcessDefaultCpuSets(GetCurrentProcess(), others.data(), static_cast<unsigned long>(others.size()));
++    SetThreadSelectedCpuSets(GetCurrentThread(), mine.data(), static_cast<unsigned long>(mine.size()));
+     return core;
+ }
+ #else
+diff --git a/ps2xTest/src/ps2_gs_tests.cpp b/ps2xTest/src/ps2_gs_tests.cpp
+index f68aa0f..c0584f6 100644
+--- a/ps2xTest/src/ps2_gs_tests.cpp
++++ b/ps2xTest/src/ps2_gs_tests.cpp
+@@ -15,6 +15,7 @@
+ #include "Stubs/GS.h"
+ #include "gs_test_sync.h"
+ 
++#include <algorithm>
+ #include <atomic>
+ #include <chrono>
+ #include <cstdint>
+@@ -5018,5 +5019,68 @@ void register_ps2_gs_tests()
+             now = 0; // even if the clock went backwards
+             t.IsFalse(timer.spend(), "a spent budget does not come back");
+         });
++
++        // rendimiento-multinucleo T3 (patch 0240): the EE thread's own core is chosen among the cores of the process
++        // affinity (a handheld-like limit, or one the player set), from 4 cores; never a core outside it.
++        tc.Run("the EE's own core stays inside the process affinity and needs 4 cores there", [](TestCase &t)
++        {
++            // This PC: 8 P cores with two logical processors each (0-15, class 1), then 8 E cores (16-23, class 0).
++            // CPU set id = 256 + logical; CoreIndex = the core's first logical processor.
++            std::vector<Ps2CpuSet> hybrid;
++            for (uint8_t l = 0u; l < 24u; ++l)
++                hybrid.push_back({256u + l, static_cast<uint8_t>(l < 16u ? l & ~1u : l), static_cast<uint8_t>(l < 16u ? 1u : 0u), l, 0u});
++            std::vector<unsigned long> mine, others;
++            const auto sorted = [](std::vector<unsigned long> v) { std::sort(v.begin(), v.end()); return v; };
++            const auto ids = [](std::initializer_list<unsigned> logicals)
++            {
++                std::vector<unsigned long> v;
++                for (unsigned l : logicals)
++                    v.push_back(256u + l);
++                return v;
++            };
++
++            // Whole PC, EE on logical 9: its core (8-9), everything else of the process elsewhere (as before 0240).
++            t.Equals(ps2EeOwnCoreChoice(hybrid.data(), hybrid.size(), 0xFFFFFFull, 9u, mine, others), 8, "whole PC: the EE's core");
++            t.IsTrue(sorted(mine) == ids({8u, 9u}), "both hyper-threads of it");
++            t.Equals(others.size(), static_cast<size_t>(22u), "the other 22 for the rest");
++            t.IsTrue(std::find(others.begin(), others.end(), 256ul + 8u) == others.end(), "none of its own");
++
++            // Whole PC, EE on core 0 (most interrupts): the last P core.
++            t.Equals(ps2EeOwnCoreChoice(hybrid.data(), hybrid.size(), 0xFFFFFFull, 1u, mine, others), 14, "not core 0: the last P core");
++
++            // Deck profile (0xFF: 4 P cores with SMT), EE on core 0: the last P core inside the affinity (6-7), not 14.
++            t.Equals(ps2EeOwnCoreChoice(hybrid.data(), hybrid.size(), 0xFFull, 0u, mine, others), 6, "deck: core 6, inside 0xFF");
++            t.IsTrue(sorted(mine) == ids({6u, 7u}), "deck: logical 6 and 7");
++            t.IsTrue(sorted(others) == ids({0u, 1u, 2u, 3u, 4u, 5u}), "deck: the rest only on 0-5");
++            t.Equals(ps2EeOwnCoreChoice(hybrid.data(), hybrid.size(), 0xFFull, 3u, mine, others), 2, "deck: the EE's core 2");
++            t.IsTrue(sorted(others) == ids({0u, 1u, 4u, 5u, 6u, 7u}), "deck: the rest on the other three cores");
++
++            // Xeon profile (0xFF0000: 8 E cores only): the best class inside the affinity is E.
++            t.Equals(ps2EeOwnCoreChoice(hybrid.data(), hybrid.size(), 0xFF0000ull, 18u, mine, others), 18, "E cores only: the EE's");
++            t.IsTrue(sorted(mine) == ids({18u}), "one logical processor");
++            t.Equals(others.size(), static_cast<size_t>(7u), "the other seven E cores");
++
++            // A Steam Deck itself: 4 cores with SMT, one class, no affinity limit.
++            std::vector<Ps2CpuSet> deck;
++            for (uint8_t l = 0u; l < 8u; ++l)
++                deck.push_back({256u + l, static_cast<uint8_t>(l & ~1u), 0u, l, 0u});
++            t.Equals(ps2EeOwnCoreChoice(deck.data(), deck.size(), 0xFFull, 5u, mine, others), 4, "Steam Deck: 4 cores are enough");
++            t.IsTrue(sorted(others) == ids({0u, 1u, 2u, 3u, 6u, 7u}), "Steam Deck: 3 cores for the rest");
++
++            // Fewer than 4 cores in the affinity: no own core, nothing chosen.
++            mine = {1u};
++            others = {2u};
++            t.Equals(ps2EeOwnCoreChoice(hybrid.data(), hybrid.size(), 0x3Full, 2u, mine, others), -1, "3 cores: none");
++            t.IsTrue(mine.empty() && others.empty(), "3 cores: empty lists");
++            t.Equals(ps2EeOwnCoreChoice(deck.data(), 6u, 0xFFull, 2u, mine, others), -1, "3 cores listed: none");
++            // The EE outside the affinity (it cannot be, but): the last best core inside it.
++            t.Equals(ps2EeOwnCoreChoice(hybrid.data(), hybrid.size(), 0xFFull, 12u, mine, others), 6, "EE outside: core 6");
++            // Sets of another processor group do not count as cores and stay with the rest, as before 0240.
++            std::vector<Ps2CpuSet> groups = deck;
++            groups.push_back({999u, 0u, 0u, 0u, 1u});
++            t.Equals(ps2EeOwnCoreChoice(groups.data(), groups.size(), 0xFFull, 5u, mine, others), 4, "group 1: same core");
++            t.IsTrue(std::find(others.begin(), others.end(), 999ul) != others.end(), "group 1: with the rest");
++            t.IsTrue(std::find(mine.begin(), mine.end(), 999ul) == mine.end(), "group 1: not the EE's");
++        });
+     });
+ }

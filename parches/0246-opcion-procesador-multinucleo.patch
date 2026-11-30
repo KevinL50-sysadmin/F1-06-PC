@@ -1,0 +1,273 @@
+diff --git a/ps2xRuntime/include/runtime/ps2_ab.h b/ps2xRuntime/include/runtime/ps2_ab.h
+index 411f6a9..1a7a15b 100644
+--- a/ps2xRuntime/include/runtime/ps2_ab.h
++++ b/ps2xRuntime/include/runtime/ps2_ab.h
+@@ -143,8 +143,9 @@ namespace ps2vu1ab
+     constexpr int kAbIdleSigOld = 189;
+ }
+ 
+-// Patch 0243 (rendimiento-multinucleo T6, A/B test): with PS2X_VIF1_ASINC=1 the VIF1, the VU1 and the GIF run on a worker
+-// beside the EE while a race is on screen (runtime/ps2_intc_queue.h). A/B mode 191: everything on the EE, as before.
++// Patch 0243 (rendimiento-multinucleo T6; on by default since T8): with PS2X_VIF1_ASINC=1 (settings.ini multinucleo = 1)
++// the VIF1, the VU1 and the GIF run on a worker beside the EE while a race is on screen (runtime/ps2_intc_queue.h). A/B
++// mode 191: everything on the EE, as before.
+ constexpr int kPs2AbVif1AsyncOff = 191;
+ 
+ // Patch 0225 (T3 of 1.1.3): spin-then-sleep waits that last a time instead of a number of PAUSE instructions. PAUSE
+diff --git a/ps2xRuntime/include/runtime/ps2_intc_queue.h b/ps2xRuntime/include/runtime/ps2_intc_queue.h
+index d760377..8270c8a 100644
+--- a/ps2xRuntime/include/runtime/ps2_intc_queue.h
++++ b/ps2xRuntime/include/runtime/ps2_intc_queue.h
+@@ -48,10 +48,11 @@ bool ps2TakeDmacCausePending();
+ void ps2DebugNoteVif1Irq(uint32_t cmd, uint32_t mark);
+ void ps2DebugDumpVif1Irqs();
+ 
+-// F1 06 port, patch 0243 (A/B test, off by default; odd/tasks/rendimiento-multinucleo.md T6): the VIF1, the VU1 and the
+-// GIF beside the EE, as on the console. With it, a VIF1 or GIF DMA start (D1/D2_CHCR.STR) and the VIF1 restart after
+-// an 'i' bit stall (VIF1_FBRST.STC) are jobs of one FIFO run by a worker thread, so the EE goes on with the game's
+-// logic for the next frame while the VU1 draws this one (F1 06 waits for the list in the next frame, func_143BF8).
++// F1 06 port, patch 0243 (odd/tasks/rendimiento-multinucleo.md T6; on by default since T8, settings.ini multinucleo):
++// the VIF1, the VU1 and the GIF beside the EE, as on the console. With it, a VIF1 or GIF DMA start (D1/D2_CHCR.STR)
++// and the VIF1 restart after an 'i' bit stall (VIF1_FBRST.STC) are jobs of one FIFO run by a worker thread, so the EE
++// goes on with the game's logic for the next frame while the VU1 draws this one (F1 06 waits for the list in the next
++// frame, func_143BF8).
+ // The worker is the only one that touches the VIF1, the VU1, the GIF arbiter and (through them) the GIF ring of patch
+ // 0082 while it has jobs; the EE first waits for it (PS2Memory and ps2DeviceSync) before anything else that reads or
+ // changes that state: reads of the VIF1, GIF, D1 and D2 registers, writes other than the queued ones, VU1 memory, the
+@@ -119,15 +120,20 @@ private:
+     std::thread m_thread;
+ };
+ 
+-// The runtime's worker (PS2X_VIF1_ASINC=1; null otherwise) and a wait for it from code that has no PS2Memory at hand
+-// (GS methods, GIF packets, GS syscalls). No-op without a worker, with nothing queued, or on the worker itself.
++// The runtime's worker (PS2X_VIF1_ASINC=1, the default since rendimiento-multinucleo T8; null otherwise) and a wait
++// for it from code that has no PS2Memory at hand (GS methods, GIF packets, GS syscalls). No-op without a worker, with
++// nothing queued, or on the worker itself.
+ void ps2SetDeviceWorker(Ps2AsyncWorker *worker);
+ void ps2DeviceSync(const char *why);
+ // The caller is the worker thread of the runtime's worker.
+ bool ps2OnDeviceWorker();
+ // The caller is the thread of any Ps2AsyncWorker (patch 0245, the GIF stream hash).
+ bool ps2OnAsyncWorkerThread();
+-// The game hook allows the runtime's worker (F1 06: while a race is on screen); see ps2_runtime.cpp.
++// The game hook allows the runtime's worker (F1 06: while a race is on screen and the GRAFICOS PC row is on); see
++// ps2_runtime.cpp.
+ void ps2SetVif1AsyncAllowed(bool allowed);
++// The runtime created its worker at start (PS2X_VIF1_ASINC=1, from the multinucleo option of settings.ini or set
++// before; rendimiento-multinucleo T8): without it, allowing does nothing until the game restarts.
++bool ps2Vif1AsyncWorkerCreated();
+ 
+ #endif // PS2_INTC_QUEUE_H
+diff --git a/ps2xRuntime/include/runtime/ps2_memory.h b/ps2xRuntime/include/runtime/ps2_memory.h
+index 004850a..fb5e9eb 100644
+--- a/ps2xRuntime/include/runtime/ps2_memory.h
++++ b/ps2xRuntime/include/runtime/ps2_memory.h
+@@ -436,9 +436,10 @@ public:
+     std::vector<PendingTransfer> m_pendingGifTransfers;
+     std::vector<PendingTransfer> m_pendingVif0Transfers;
+     std::vector<PendingTransfer> m_pendingVif1Transfers;
+-    // Patch 0243 (A/B test, off by default; runtime/ps2_intc_queue.h): with a worker set, allowed (the game hook: in a
+-    // race) and A/B mode other than 191, D1/D2 starts and VIF1_FBRST.STC become jobs of the worker. The EE waits for the
+-    // worker (asyncSync) before every other access to what the worker touches.
++    // Patch 0243 (on by default since rendimiento-multinucleo T8; runtime/ps2_intc_queue.h): with a worker set, allowed
++    // (the game hook: in a race, with the GRAFICOS PC row on) and A/B mode other than 191, D1/D2 starts and
++    // VIF1_FBRST.STC become jobs of the worker. The EE waits for the worker (asyncSync) before every other access to
++    // what the worker touches.
+     void setAsyncWorker(Ps2AsyncWorker *worker);
+     void setAsyncAllowed(bool allowed) { m_asyncAllowed.store(allowed, std::memory_order_relaxed); }
+     bool asyncNow() const;
+diff --git a/ps2xRuntime/src/lib/ps2_options.cpp b/ps2xRuntime/src/lib/ps2_options.cpp
+index 2cbdfdd..8f4f62a 100644
+--- a/ps2xRuntime/src/lib/ps2_options.cpp
++++ b/ps2xRuntime/src/lib/ps2_options.cpp
+@@ -339,6 +339,15 @@ namespace ps2x
+              "Distancia a la que se ve el escenario del circuito (gradas, arboles, carteles...), en tanto por ciento de\n"
+              "la de la PS2: 100 = como en la PS2 (los objetos se funden a 150, 300, 450 o 1200 m segun su tipo); 150 =\n"
+              "lejos; 200 = muy lejos (al doble)."},
++            // rendimiento-multinucleo T8: also a row of GRAFICOS PC. 1 creates the VIF1/VU1/GIF worker of patch 0243 at
++            // start (ps2_runtime.cpp); the game hook reads the row every frame and only lets the worker run in a race
++            // with it on (src/f1_overrides.cpp), so turning it off counts at once and turning it on needs a restart
++            // when the game started with 0 (no worker). On in development too: the scripts measure what the player
++            // gets (PS2X_VIF1_ASINC=0 or A/B mode 191 for the old path).
++            {"multinucleo", "PS2X_VIF1_ASINC", "1", {{"0", "0"}, {"1", "1"}}, 0, 0,
++             "Procesador multinucleo: 1 = en carrera, el trabajo de la VU1 y del dibujo va en otro hilo, a la vez que el\n"
++             "resto del juego (mas fotogramas por segundo en procesadores con pocos nucleos o lentos); 0 = todo en un\n"
++             "hilo, como antes. Pasar de 0 a 1 se aplica al reiniciar el juego."},
+             // Fase 5 (T16): also the OPPONENT AI row of the game's DIFFICULTY menu; the race reads it when it sets up
+             // the AI drivers and cars (src/f1_overrides.cpp, ps2_ai_difficulty.h).
+             {"dificultad_ia", "PS2X_DIFICULTAD_IA", "0", {}, 0, 100,
+@@ -774,7 +783,7 @@ namespace ps2x
+         static const std::vector<std::vector<std::string>> pages = {
+             {},
+             {"filtro", "supersampling", "alta_resolucion", "vsync", "mostrar_fps", "pantalla", "volumen", "detalle_coches",
+-             "distancia_circuito"},
++             "distancia_circuito", "multinucleo"},
+             {"saltar_intro", "latencia_audio", "audio_mono", "vibracion", "daltonismo", "tecla_foto", "hud", "tecla_hud",
+              "cargas_rapidas", "fov", "tecla_modo_foto"},
+             {"aspecto", "tamano_ventana", "gs"},
+diff --git a/ps2xRuntime/src/lib/ps2_options_menu.cpp b/ps2xRuntime/src/lib/ps2_options_menu.cpp
+index 704275e..1097989 100644
+--- a/ps2xRuntime/src/lib/ps2_options_menu.cpp
++++ b/ps2xRuntime/src/lib/ps2_options_menu.cpp
+@@ -120,7 +120,11 @@ namespace
+               {"distancia_circuito", "Distancia del escenario",
+                {{"100", "Como en PS2"}, {"150", "Lejos"}, {"200", "Muy lejos"}},
+                "Gradas, árboles y carteles del circuito se ven hasta 1,5 o 2 veces más lejos que en la PS2 "
+-               "(150, 300, 450 o 1200 m según el objeto)."}}},
++               "(150, 300, 450 o 1200 m según el objeto)."},
++              // rendimiento-multinucleo T8.
++              {"multinucleo", "Procesador multinúcleo", {{"1", "Sí"}, {"0", "No"}},
++               "Reparte la carrera entre varios núcleos: más fluida en procesadores con pocos núcleos o lentos. Si el "
++               "juego arrancó con No, Sí se aplica al reiniciarlo."}}},
+             {"Sonido",
+              {{"volumen", "Volumen", {}, "El volumen de todo el sonido del juego."},
+               // Fase 5 (T5, T6).
+diff --git a/ps2xRuntime/src/lib/ps2_runtime.cpp b/ps2xRuntime/src/lib/ps2_runtime.cpp
+index bf888af..5d2c632 100644
+--- a/ps2xRuntime/src/lib/ps2_runtime.cpp
++++ b/ps2xRuntime/src/lib/ps2_runtime.cpp
+@@ -1909,6 +1909,11 @@ namespace
+     PS2Runtime *s_asyncRuntime = nullptr;
+ }
+ 
++bool ps2Vif1AsyncWorkerCreated()
++{
++    return s_asyncRuntime != nullptr;
++}
++
+ void ps2SetVif1AsyncAllowed(bool allowed)
+ {
+     PS2Runtime *const runtime = s_asyncRuntime;
+@@ -2019,8 +2024,10 @@ bool PS2Runtime::syncCoreSubsystems()
+                                              (cpuContext->vu0_vpu_stat & ~0x0600u) |
+                                              (m_vu1.state().stoppedByD ? 0x0200u : 0u) |
+                                              (m_vu1.state().stoppedByT ? 0x0400u : 0u); });
+-    // Patch 0243 (A/B test, off by default): PS2X_VIF1_ASINC=1 creates the VIF1/VU1/GIF worker; the game hook allows it
+-    // (ps2SetVif1AsyncAllowed) and A/B mode 191 runs everything on the EE again, as before.
++    // Patch 0243: PS2X_VIF1_ASINC=1 creates the VIF1/VU1/GIF worker; the game hook allows it (ps2SetVif1AsyncAllowed)
++    // and A/B mode 191 runs everything on the EE again, as before. rendimiento-multinucleo T8: settings.ini sets the
++    // variable from its multinucleo option (1 by default, a GRAFICOS PC row) unless it was already set, which wins
++    // (tests); read once here, so a worker only exists if the game started with it.
+     static const bool s_asyncVif1 = []()
+     {
+         const char *value = std::getenv("PS2X_VIF1_ASINC");
+@@ -2037,7 +2044,8 @@ bool PS2Runtime::syncCoreSubsystems()
+                                      s_asyncRuntime->postEeEvent(EeEvent{EeEventType::Dmac}); });
+         m_memory.setAsyncWorker(s_worker);
+         ps2SetDeviceWorker(s_worker);
+-        std::printf("[vif1:asinc] trabajador VIF1/VU1/GIF creado (parche 0243; modo A/B 191 = sin el)\n");
++        std::printf("[vif1:asinc] trabajador VIF1/VU1/GIF creado (parche 0243, opcion multinucleo o PS2X_VIF1_ASINC; "
++                    "modo A/B 191 = sin el)\n");
+         std::fflush(stdout);
+     }
+     resetIop();
+diff --git a/ps2xTest/src/ps2_options_menu_tests.cpp b/ps2xTest/src/ps2_options_menu_tests.cpp
+index 3029c03..471a03b 100644
+--- a/ps2xTest/src/ps2_options_menu_tests.cpp
++++ b/ps2xTest/src/ps2_options_menu_tests.cpp
+@@ -283,10 +283,11 @@ void register_ps2_options_menu_tests()
+         tc.Run("each page of the game's OPTIONS with DEFAULT VALUES has its own options", [](TestCase &t)
+         {
+             using Keys = std::vector<std::string>;
++            // rendimiento-multinucleo T8: MULTI-CORE PROCESSING (multinucleo), the tenth.
+             t.IsTrue(ps2x::gameOptionsPageKeys(1) == Keys{"filtro", "supersampling", "alta_resolucion", "vsync",
+                                                            "mostrar_fps", "pantalla", "volumen", "detalle_coches",
+-                                                           "distancia_circuito"},
+-                     "PC GRAPHICS: its nine rows");
++                                                           "distancia_circuito", "multinucleo"},
++                     "PC GRAPHICS: its ten rows");
+             t.IsTrue(ps2x::gameOptionsPageKeys(2) == Keys{"saltar_intro", "latencia_audio", "audio_mono", "vibracion",
+                                                            "daltonismo", "tecla_foto", "hud", "tecla_hud",
+                                                            "cargas_rapidas", "fov", "tecla_modo_foto"},
+@@ -325,7 +326,7 @@ void register_ps2_options_menu_tests()
+                 "saltar_intro = 1\nlatencia_audio = alta\naudio_mono = 1\nvibracion = 30\ndaltonismo = tritanopia\n"
+                 "tecla_foto = f9\nhud = oculto\ntecla_hud = f7\ncargas_rapidas = 0\nfov = 20\ntecla_modo_foto = p\n"
+                 "dificultad_ia = 40\nred_puerto = 50700\nred_calidad = alta\nred_publicas = 1\ndetalle_coches = 0\n"
+-                "distancia_circuito = 200\n";
++                "distancia_circuito = 200\nmultinucleo = 0\n";
+             for (int page : {1, 2})
+             {
+                 const Environment environment = {{"PS2X_VOLUMEN", "10"}};
+@@ -731,6 +732,67 @@ void register_ps2_options_menu_tests()
+             t.Equals(fileValue(saved, "detalle_coches"), std::string("1"), "the other options keep their values");
+         });
+ 
++        // rendimiento-multinucleo T8: the asynchronous VIF1/VU1/GIF worker of patch 0243 (multinucleo = 1, the default
++        // for the player and in development; a settings.ini without the key gets it too) or everything on the EE as
++        // before (0). It stands for PS2X_VIF1_ASINC, which still wins over the file (tests).
++        tc.Run("the multinucleo option has its default, variable, checks and number", [](TestCase &t)
++        {
++            t.Equals(ps2x::parseOptions("").values.at("multinucleo"), std::string("1"), "on by default");
++            t.Equals(fileValue("", "multinucleo", true), std::string("1"), "also in development");
++            const ps2x::OptionsFile older = ps2x::parseOptions("vsync = 1\ndistancia_circuito = 150\n");
++            t.IsTrue(older.warnings.empty(), "a file of an older version gives no warning");
++            t.Equals(older.values.at("multinucleo"), std::string("1"), "and its players get it on");
++            t.IsTrue(contains(ps2x::defaultOptionsText(false), "multinucleo = 1\n"), "the template has it");
++            t.IsTrue(contains(ps2x::defaultOptionsText(true), "multinucleo = 1\n"), "also in development");
++            t.IsTrue(contains(ps2x::defaultOptionsText(false), "distancia_circuito = 100\n"), "and keeps distancia_circuito");
++
++            const auto variableOf = [](const ps2x::OptionsFile &file, const Environment &environment)
++            {
++                std::string variable = "<none>";
++                for (const ps2x::EnvironmentSetting &setting : ps2x::optionsEnvironment(file, environmentOf(environment)))
++                    if (setting.variable == "PS2X_VIF1_ASINC")
++                        variable = setting.value;
++                return variable;
++            };
++            const ps2x::OptionsFile off = ps2x::parseOptions("multinucleo = 0\n");
++            t.IsTrue(off.warnings.empty(), "a valid value gives no warning");
++            t.Equals(variableOf(off, {}), std::string("0"), "multinucleo = 0 -> PS2X_VIF1_ASINC=0");
++            t.Equals(variableOf(ps2x::parseOptions(""), {}), std::string("1"), "no key -> PS2X_VIF1_ASINC=1");
++            t.Equals(variableOf(off, {{"PS2X_VIF1_ASINC", "1"}}), std::string("<none>"),
++                     "a variable already set is left as it is");
++
++            const ps2x::OptionsFile bad = ps2x::parseOptions("multinucleo = 2\n");
++            t.Equals(bad.warnings.size(), size_t{1u}, "a bad value warns");
++            t.Equals(bad.values.at("multinucleo"), std::string("1"), "and takes the default");
++
++            for (const char *value : {"0", "1"})
++            {
++                const Environment environment = {{"PS2X_VIF1_ASINC", value}};
++                const ps2x::OptionsMenuModel forced = ps2x::makeOptionsMenuModel(
++                    value[0] == '1' ? "multinucleo = 0\n" : "multinucleo = 1\n", false,
++                    ps2x::optionsForcedByEnvironment(environmentOf(environment)), environmentOf(environment));
++                t.Equals(forced.current.at("multinucleo"), std::string(value),
++                         std::string("PS2X_VIF1_ASINC=") + value + " wins over the file");
++                t.IsTrue(forced.forced.count("multinucleo") != 0u, "and the row cannot change it");
++            }
++
++            ps2x::OptionsMenuModel model = ps2x::makeOptionsMenuModel("", false, {}, environmentOf({}));
++            float value = -99.0f;
++            t.IsTrue(ps2x::menuOptionNumber(model, "multinucleo", value), "a number for the game's row");
++            t.Equals(value, 1.0f, "on");
++            t.IsTrue(ps2x::setMenuOptionNumber(model, "multinucleo", 0.0f), "off");
++            t.Equals(model.current.at("multinucleo"), std::string("0"), "is 0");
++            t.IsFalse(ps2x::setMenuOptionNumber(model, "multinucleo", 2.0f), "no third value");
++            t.Equals(model.current.at("multinucleo"), std::string("0"), "stays 0");
++            const std::string saved =
++                ps2x::rewriteOptionsText("vsync = 0\n", ps2x::menuValuesToSave(model), false);
++            t.Equals(fileValue(saved, "multinucleo"), std::string("0"), "CONFIRM writes it");
++            t.IsTrue(contains(saved, "\nmultinucleo = 0\n"), "as its own key line");
++            t.Equals(fileValue(saved, "distancia_circuito"), std::string("100"), "the other options keep their values");
++            ps2x::resetMenuOptionsToDefaults(model, ps2x::gameOptionsPageKeys(1));
++            t.Equals(model.current.at("multinucleo"), std::string("1"), "PC GRAPHICS > DEFAULT VALUES turns it on");
++        });
++
+         // Controles personalizados T1 (S1): the button of each driving action, one of cross, square, circle, L1, R1, L2,
+         // R2 and (controles-en-carrera T3) triangle; the original game's by default.
+         tc.Run("the driving button options have their defaults, variables, checks and numbers", [](TestCase &t)
+diff --git a/ps2xTest/src/ps2_user_paths_tests.cpp b/ps2xTest/src/ps2_user_paths_tests.cpp
+index bcf94de..5e0e4aa 100644
+--- a/ps2xTest/src/ps2_user_paths_tests.cpp
++++ b/ps2xTest/src/ps2_user_paths_tests.cpp
+@@ -748,8 +748,8 @@ void register_ps2_user_paths_tests()
+                          std::string("key line of ") + spec.key);
+                 t.IsTrue(spec.comment != nullptr && spec.comment[0] != '\0', std::string("comment of ") + spec.key);
+             }
+-            t.Equals(ps2x::optionSpecs().size(), size_t{36},
+-                     "thirty-six options (fase 5: fifteen more; lejania: two; vigilante: one; controles: six; audio: one)");
++            t.Equals(ps2x::optionSpecs().size(), size_t{37},
++                     "thirty-seven options (fase 5: fifteen more; lejania: two; vigilante: one; controles: six; audio: one; multinucleo: one)");
+ 
+             const std::string development = ps2x::defaultOptionsText(true);
+             const ps2x::OptionsFile parsedDevelopment = ps2x::parseOptions(development, "opciones.ini", true);

@@ -4,6 +4,59 @@ All notable changes for players are listed here, newest first. Each GitHub relea
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [1.3.0] - 2026-12-02
+
+### Added
+
+- **MULTI-CORE PROCESSING** in **OPTIONS > PC OPTIONS > PC GRAPHICS** (also in RecompLauncher as "Multi-core
+  processing" and as `multinucleo` in `config\settings.ini`), **on by default**: in a race, the vector unit (VU1) and
+  what it sends to the graphics card run on another core alongside the game's logic, as on the PS2, instead of
+  everything on one core. Races get many more frames per second on processors with few or slow cores (laptops,
+  Steam Deck and other handheld PCs, old Xeons): measured on the developer's PC limited like those CPUs, about
+  +55 % with 4 cores and 8 threads at 1.7 GHz and +68 % with 2 cores and 4 threads. A fast PC already runs at 50
+  either way. The picture and the game do not change. OFF runs everything on one core, as before: switching it off
+  counts from the next race; if the game started with it off, ON says ON RESTART and applies when the game restarts.
+  The row is not in the race pause menu (its PC GRAPHICS page has room for nine rows). An
+  existing `settings.ini` without the key gets it on. `PS2X_VIF1_ASINC=0` or `=1` overrides the file (tests).
+- **CAMERA** is a sixth action in **PC CONTROLS** (and `boton_camara` in `config\settings.ini`): the button that
+  changes the race camera, Triangle by default, with the same eight buttons as the other actions.
+  Nothing changes for you: with an action on Triangle from 1.2.0 (for example LOOK BEHIND), CAMERA takes the button
+  that action left free, as before (R1 in that example). RecompLauncher's "Driving controls" presets set it too.
+- **PC CONTROLS** in the race pause menu, under OPTIONS next to PC GRAPHICS: change the driving buttons without
+  leaving the race. They are saved with CONFIRM (the last row; Triangle goes back without saving) and the race uses them when you go back to it. DEFAULT
+  VALUES is only in the main menu page.
+
+### Changed
+
+- **PC CONTROLS** assigns by pressing: select an action with X, its button clears ("PRESS A BUTTON...") and the
+  next button you press becomes its button. If another action had it, that action goes back to its own original
+  button if it is free, or else to the first free one (X, Square, Circle, Triangle, L1, R1, L2, R2), instead of
+  swapping. START or 5 seconds without a press keep the old button, and the button you press does not also accept
+  or go back in the menu. Left and right still go through the buttons, with the same rule. Changes on the page
+  are saved with CONFIRM, the last row, in the main menu and in the race pause; Triangle goes back without
+  saving.
+
+### Fixed
+
+- R3 or the photo mode key (F8) opened photo mode from the race pause menu and in the garage, because the race is
+  still drawn underneath. Photo mode now opens only while driving, on the results screen and in a replay. The
+  pause menu's PHOTO MODE entry did nothing in a Grand Prix weekend; it now turns photo mode on when you go back
+  to the race. Right after pausing a replay, its controls (J, K, L; L2, R2, SELECT) no longer rewind or stop it.
+- Pausing now freezes everything on screen: in the race pause, the replay pause, a replay stopped with K or SELECT
+  and photo mode, the camera kept shaking with the speed and the driver's hands and helmet kept moving, and with
+  the speed effects on (blur, zoom and screen shake) the picture of a fast car kept shaking and blurring. They
+  carry on as before when the race or the replay goes on.
+- Vibration: pausing in photo mode while the controller vibrated left it vibrating, and it vibrated again for about
+  5 seconds. The vibration now stops at once in every pause and in photo mode, there is none while you watch a
+  replay, and it comes back with the game's next vibration when you drive again (controller, DualSense, wheel and
+  player 2).
+- After loading, one of the game's threads stayed at a raised priority for the whole session, because the
+  recompiled system call that changes a thread's priority did not return the old one as the PS2 does (found in
+  F1 05 PC). It now goes back to its own priority.
+- **PC OPTIONS**: opening PC GRAPHICS, PC DISPLAY, PC SETTINGS, PC CONTROLS or PC NETPLAY, and going back with
+  CONFIRM or Triangle, swapped the rows at once. The page change now plays the game's own screen transition, like
+  the rest of the menus (found in F1 05 PC).
+
 ## [1.2.0] - 2026-11-23
 
 ### Added

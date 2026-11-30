@@ -9,8 +9,8 @@ English only, no em or en dashes. Discord is updated by the release workflow.
 - With Windows' *Balanced* power plan and background programs, the 22-car race start can drop to about 42-45 fps for
   a few seconds: use *High performance*.
 - CAR DETAIL HIGH costs about 16 % CPU at the start; MAXIMUM runs at about 25 fps there. AS ON PS2 is the default.
-- Custom driving controls (PC CONTROLS) only apply in Quick Race. (fixed-in: 1.2.0)
-- Linux/Proton: the game can be silent because some copied game files come out damaged. (fixed-in: 1.2.0)
+- The stick and trigger dead zones cannot be changed yet (issue #4).
+- MULTI-CORE PROCESSING can only be changed from the main menu, not from the race pause menu.
 - Capture/streaming tools such as Sunshine can cause stutter in menus.
 - Netplay is experimental: 2 players, signed but not encrypted.
 - No 60 fps mode. The `.exe` is not code-signed (SmartScreen warning).

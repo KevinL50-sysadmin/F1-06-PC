@@ -1,0 +1,152 @@
+diff --git a/ps2xRuntime/src/lib/Kernel/Syscalls/Thread.cpp b/ps2xRuntime/src/lib/Kernel/Syscalls/Thread.cpp
+index 5110ee2..1fc5318 100644
+--- a/ps2xRuntime/src/lib/Kernel/Syscalls/Thread.cpp
++++ b/ps2xRuntime/src/lib/Kernel/Syscalls/Thread.cpp
+@@ -112,7 +112,8 @@ namespace ps2_syscalls
+             const int priority = static_cast<int>(getRegU32(ctx, 5));
+             int oldPriority = 0;
+             const int result = ee.changePriority(id, priority, interruptSafe, oldPriority);
+-            setReturnS32(ctx, result);
++            // Patch 0254: on success the EE kernel returns the previous priority (old = Change(self, n); Change(self, old)).
++            setReturnS32(ctx, result == KE_OK ? oldPriority : result);
+             ee.transferIfRequested(interruptSafe);
+         }
+ 
+diff --git a/ps2xTest/src/ps2_runtime_kernel_tests.cpp b/ps2xTest/src/ps2_runtime_kernel_tests.cpp
+index b1f59e6..e6f6843 100644
+--- a/ps2xTest/src/ps2_runtime_kernel_tests.cpp
++++ b/ps2xTest/src/ps2_runtime_kernel_tests.cpp
+@@ -598,6 +598,50 @@ namespace
+             std::memset(&ctx, 0, sizeof(ctx));
+         }
+     };
++
++    // Patch 0254: ChangeThreadPriority / iChangeThreadPriority through the syscall interface.
++    constexpr int KE_ILLEGAL_PRIORITY = -403;
++    constexpr uint32_t K_SYSCALL_CHANGE_PRIORITY = 0x29u;
++    constexpr uint32_t K_SYSCALL_ICHANGE_PRIORITY = static_cast<uint32_t>(-0x2A);
++
++    void setupMainThreadForPriorityTest(TestEnv &env)
++    {
++        env.ctx.pc = 0x00100000u;
++        setRegU32(env.ctx, 29, 0x01FFFFF0u);
++        setRegU32(env.ctx, 4, 0x0036A7F0u);
++        setRegU32(env.ctx, 5, 0xFFFFFFFFu);
++        setRegU32(env.ctx, 6, 0x00020000u);
++        callSyscall(0x3Cu, env.rdram.data(), &env.ctx, &env.runtime); // SetupThread
++        // The runtime's main thread starts at priority 0, which ChangeThreadPriority itself rejects; games set their
++        // own priority first (crt0/main), so start from a known, legal one.
++        setRegU32(env.ctx, 4, 0u);
++        setRegU32(env.ctx, 5, 10u);
++        callSyscall(K_SYSCALL_CHANGE_PRIORITY, env.rdram.data(), &env.ctx, &env.runtime);
++    }
++
++    int32_t changePriorityCall(TestEnv &env, uint32_t syscall, int id, int priority)
++    {
++        setRegU32(env.ctx, 2, 0xDEADBEEFu);
++        setRegU32(env.ctx, 4, static_cast<uint32_t>(id));
++        setRegU32(env.ctx, 5, static_cast<uint32_t>(priority));
++        callSyscall(syscall, env.rdram.data(), &env.ctx, &env.runtime);
++        return getRegS32(env.ctx, 2);
++    }
++
++    // current_priority reported by ReferThreadStatus (syscall 0x30), or INT32_MIN if the call fails.
++    int32_t referPriority(TestEnv &env, int id)
++    {
++        setRegU32(env.ctx, 4, static_cast<uint32_t>(id));
++        setRegU32(env.ctx, 5, K_STATUS_ADDR);
++        callSyscall(0x30u, env.rdram.data(), &env.ctx, &env.runtime);
++        if (getRegS32(env.ctx, 2) < 0)
++        {
++            return INT32_MIN;
++        }
++        EeThreadStatusAbi status{};
++        std::memcpy(&status, env.rdram.data() + K_STATUS_ADDR, sizeof(status));
++        return status.current_priority;
++    }
+ }
+ 
+ void register_ps2_runtime_kernel_tests()
+@@ -1215,6 +1259,82 @@ void register_ps2_runtime_kernel_tests()
+                      "main thread status must never expose a live stack-pointer snapshot");
+         });
+ 
++        tc.Run("ChangeThreadPriority returns the previous priority so the game can restore it", [](TestCase &t)
++        {
++            TestEnv env;
++            setupMainThreadForPriorityTest(env);
++            const int32_t original = referPriority(env, 0);
++            t.Equals(original, 10, "the main thread should start at the priority set by the test setup");
++
++            // The game's pattern (sub_002FA108): old = ChangeThreadPriority(self, 30); ChangeThreadPriority(self, old).
++            const int32_t old = changePriorityCall(env, K_SYSCALL_CHANGE_PRIORITY, 0, 30);
++            t.Equals(old, original, "ChangeThreadPriority must return the previous priority, not KE_OK");
++            t.Equals(referPriority(env, 0), 30, "the thread should now run at priority 30");
++
++            const int32_t restored = changePriorityCall(env, K_SYSCALL_CHANGE_PRIORITY, 0, old);
++            t.Equals(restored, 30, "restoring must succeed and return the temporary priority 30");
++            t.Equals(referPriority(env, 0), original, "the thread must be back at its original priority");
++
++            t.Equals(changePriorityCall(env, K_SYSCALL_CHANGE_PRIORITY, 0, 0), KE_ILLEGAL_PRIORITY,
++                     "priority 0 must still be KE_ILLEGAL_PRIORITY");
++            t.Equals(changePriorityCall(env, K_SYSCALL_CHANGE_PRIORITY, 0, 128), KE_ILLEGAL_PRIORITY,
++                     "priority 128 must still be KE_ILLEGAL_PRIORITY");
++            t.Equals(referPriority(env, 0), original, "an illegal priority must leave the thread unchanged");
++        });
++
++        tc.Run("iChangeThreadPriority returns the previous priority", [](TestCase &t)
++        {
++            TestEnv env;
++            setupMainThreadForPriorityTest(env);
++            const int32_t original = referPriority(env, 0);
++
++            t.Equals(changePriorityCall(env, K_SYSCALL_ICHANGE_PRIORITY, 0, 30), original,
++                     "iChangeThreadPriority must return the previous priority, not KE_OK");
++            t.Equals(referPriority(env, 0), 30, "iChangeThreadPriority should apply the new priority");
++            t.Equals(changePriorityCall(env, K_SYSCALL_ICHANGE_PRIORITY, 0, original), 30,
++                     "restoring through iChangeThreadPriority must return 30");
++            t.Equals(referPriority(env, 0), original, "the thread must be back at its original priority");
++            t.Equals(changePriorityCall(env, K_SYSCALL_ICHANGE_PRIORITY, 0, 0), KE_ILLEGAL_PRIORITY,
++                     "iChangeThreadPriority must still reject priority 0");
++        });
++
++        tc.Run("ChangeThreadPriority on another thread returns that thread's previous priority", [](TestCase &t)
++        {
++            TestEnv env;
++            setupMainThreadForPriorityTest(env);
++            const int32_t mainPriority = referPriority(env, 0);
++
++            EeThreadCreateAbi threadParam{};
++            threadParam.func = K_SCHED_HIGH;
++            threadParam.stack = 0x00018000u;
++            threadParam.stack_size = 0x1000;
++            threadParam.gp_reg = 0x00123400u;
++            threadParam.initial_priority = 45;
++            std::memcpy(env.rdram.data() + K_PARAM_ADDR, &threadParam, sizeof(threadParam));
++            setRegU32(env.ctx, 4, K_PARAM_ADDR);
++            CreateThread(env.rdram.data(), &env.ctx, &env.runtime);
++            const int32_t other = getRegS32(env.ctx, 2);
++            t.IsTrue(other >= 2, "CreateThread should create a second thread");
++
++            t.Equals(changePriorityCall(env, K_SYSCALL_CHANGE_PRIORITY, other, 60), 45,
++                     "changing another thread must return that thread's previous priority");
++            t.Equals(referPriority(env, other), 60, "the other thread should now be at priority 60");
++            t.Equals(referPriority(env, 0), mainPriority, "the calling thread must keep its own priority");
++        });
++
++        tc.Run("ChangeThreadPriority with an unknown thread id keeps KE_UNKNOWN_THID", [](TestCase &t)
++        {
++            TestEnv env;
++            setupMainThreadForPriorityTest(env);
++            const int32_t mainPriority = referPriority(env, 0);
++
++            t.Equals(changePriorityCall(env, K_SYSCALL_CHANGE_PRIORITY, 0x7FFF, 30), KE_UNKNOWN_THID,
++                     "ChangeThreadPriority must reject unknown thread ids");
++            t.Equals(changePriorityCall(env, K_SYSCALL_ICHANGE_PRIORITY, 0x7FFF, 30), KE_UNKNOWN_THID,
++                     "iChangeThreadPriority must reject unknown thread ids");
++            t.Equals(referPriority(env, 0), mainPriority, "a rejected call must leave the calling thread unchanged");
++        });
++
+         tc.Run("guest-visible RAM size stays 32MB", [](TestCase &t)
+         {
+             TestEnv env;

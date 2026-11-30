@@ -1,0 +1,105 @@
+diff --git a/ps2xRuntime/src/lib/Kernel/Stubs/Pad.cpp b/ps2xRuntime/src/lib/Kernel/Stubs/Pad.cpp
+index 4f5a95d..09e44eb 100644
+--- a/ps2xRuntime/src/lib/Kernel/Stubs/Pad.cpp
++++ b/ps2xRuntime/src/lib/Kernel/Stubs/Pad.cpp
+@@ -682,6 +682,7 @@ namespace ps2_stubs
+         // also sends each command once, as g_lastSmall/Large did): off at once in the photo mode, the pauses and the
+         // replay standing still (ps2x::portMotionFrozenNow, looked at on every pad read and every command), and back
+         // only with the game's next command. [vibracion] in the log when it stops and when it lets the game again.
++        // revision-usuario-25nov T1 (S1): also the whole replay, running too (ps2x::portRumbleAllowedNow).
+         ps2x::RumbleGate g_rumbleGate[kPadPortCount];
+ 
+         void sendRumble(int port, const ps2x::RumbleCommand &command)
+@@ -715,7 +716,7 @@ namespace ps2_stubs
+             const bool wasStopped = gate.stopped();
+             float lastSmall = 0.0f, lastLarge = 0.0f;
+             const bool hadCommand = gate.lastCommand(lastSmall, lastLarge);
+-            const bool stopped = ps2x::portMotionFrozenNow();
++            const bool stopped = !ps2x::portRumbleAllowedNow();
+             const ps2x::RumbleCommand out =
+                 command ? gate.game(smallMotor, largeMotor, stopped) : gate.hold(stopped);
+             noteRumbleGate(port, wasStopped, hadCommand, lastSmall, lastLarge);
+diff --git a/ps2xRuntime/src/lib/ps2_port_context.h b/ps2xRuntime/src/lib/ps2_port_context.h
+index b30d9e3..4f796a4 100644
+--- a/ps2xRuntime/src/lib/ps2_port_context.h
++++ b/ps2xRuntime/src/lib/ps2_port_context.h
+@@ -162,6 +162,16 @@ namespace ps2x
+                context == PortContext::ReplayPaused || (context == PortContext::Replay && replayStill);
+     }
+ 
++    // revision-usuario-25nov T1 (S1): whether the pad's motors may follow the game's rumble (RumbleGate,
++    // Kernel/Stubs/Pad.cpp). Not while the player only watches: the photo mode, the game's two pause menus and the
++    // replay, running or stopped (unlike portMotionFrozen: the running replay still animates, it only does not shake
++    // the pad). Elsewhere as before: the race, and the menus, loading, garage and results (the game's own rumble there,
++    // if any, comes from the player's input or the race just driven).
++    inline bool portRumbleAllowed(PortContext context)
++    {
++        return context != PortContext::Replay && !portMotionFrozen(context, false);
++    }
++
+     inline const char *portContextName(PortContext context)
+     {
+         switch (context)
+@@ -203,4 +213,6 @@ namespace ps2x
+     // portMotionFrozen with the context of now (without the PC window: the game goes on under it) and the replay's
+     // port speed (replayScrubStill, ps2_replay_scrub.h).
+     bool portMotionFrozenNow();
++    // portRumbleAllowed with the context of now (without the PC window, as portMotionFrozenNow).
++    bool portRumbleAllowedNow();
+ }
+diff --git a/ps2xRuntime/src/lib/ps2_runtime.cpp b/ps2xRuntime/src/lib/ps2_runtime.cpp
+index 30ffa90..0d11f77 100644
+--- a/ps2xRuntime/src/lib/ps2_runtime.cpp
++++ b/ps2xRuntime/src/lib/ps2_runtime.cpp
+@@ -828,6 +828,11 @@ namespace ps2x
+     {
+         return portMotionFrozen(portContext(gameContext(), photoModeActive(), false), replayScrubStill());
+     }
++
++    bool portRumbleAllowedNow()
++    {
++        return portRumbleAllowed(portContext(gameContext(), photoModeActive(), false));
++    }
+ }
+ 
+ // Aspecto T4: the help bars at the bottom of the picture (ps2_host_overlay.h): the photo mode's when it goes on, the
+diff --git a/ps2xTest/src/pad_input_tests.cpp b/ps2xTest/src/pad_input_tests.cpp
+index 92b4df5..b7fbf89 100644
+--- a/ps2xTest/src/pad_input_tests.cpp
++++ b/ps2xTest/src/pad_input_tests.cpp
+@@ -4,6 +4,7 @@
+ #include "Stubs/Pad.h"
+ #include "ps2_pad_players.h"
+ #include "ps2_rumble_gate.h"
++#include "ps2_port_context.h"
+ 
+ #include <vector>
+ #include <cstdint>
+@@ -747,5 +748,27 @@ void register_pad_input_tests()
+             c = gate.game(0.0f, 0.0f, false);
+             t.IsTrue(c.send && c.smallMotor == 0.0f && c.largeMotor == 0.0f, "an off command after it is sent too");
+         });
++
++        // revision-usuario-25nov T1 (S1): the replay (running, stopped with K or under its pause menu) keeps the
++        // motors off; driving again they come back with the game's next command.
++        tc.Run("the rumble stays off through the replay and comes back driving", [](TestCase &t)
++               {
++            using ps2x::PortContext;
++            const auto off = [](PortContext context) { return !ps2x::portRumbleAllowed(context); };
++            ps2x::RumbleGate gate;
++            ps2x::RumbleCommand c = gate.game(0.6f, 1.0f, off(PortContext::Driving));
++            t.IsTrue(c.send && c.largeMotor == 1.0f, "driving: the game's rumble is sent");
++            c = gate.hold(off(PortContext::Replay));
++            t.IsTrue(c.send && c.smallMotor == 0.0f && c.largeMotor == 0.0f, "the replay running turns the motors off");
++            t.IsFalse(gate.game(0.6f, 1.0f, off(PortContext::Replay)).send, "the game's rumble in the replay is not sent");
++            t.IsFalse(gate.hold(off(PortContext::ReplayPaused)).send, "its pause: still off, nothing sent");
++            t.IsFalse(gate.game(0.0f, 0.8f, off(PortContext::Replay)).send, "back to the replay: still off");
++            t.IsTrue(gate.stopped(), "stopped through the whole replay");
++            t.IsFalse(gate.hold(off(PortContext::Driving)).send, "driving again sends nothing by itself");
++            c = gate.game(0.6f, 1.0f, off(PortContext::Driving));
++            t.IsTrue(c.send && c.smallMotor == 0.6f && c.largeMotor == 1.0f, "the game's next command is sent");
++            t.IsTrue(off(PortContext::PhotoMode) && off(PortContext::RacePaused), "photo mode and pause stay off");
++            t.IsFalse(ps2x::portMotionFrozen(PortContext::Replay, false), "the running replay still animates");
++        });
+     });
+ }

@@ -32,6 +32,9 @@ with its own fonts, colours and controller navigation: no overlays, no external 
 - **Beyond-PS2 detail**: a CAR DETAIL option with REDUCED, AS ON PS2 (default), HIGH or MAXIMUM, where every car is
   drawn with the player car's full detail, and a SCENERY DISTANCE option (AS ON PS2, FAR, VERY FAR) that pushes the scenery fade
   distances further out.
+- **Multi-core races** (MULTI-CORE PROCESSING, on by default): the vector unit that draws the race runs on another
+  core alongside the game's logic, as on the PS2, so processors with few or slow cores (laptops, handheld PCs) get
+  many more frames per second in a race.
 - **Photo mode**: freezes the race, free camera, switch to any car and any race camera; **replays** with rewind and
   fast-forward.
 - **PNG screenshots** (F12), race **HUD** full / minimal / hidden, **fast loads** (race load about 2 s shorter, back to
@@ -91,6 +94,13 @@ owners.
   them if its usage is high. On a CPU-bound PC they do not help: in a player's logs, a race ran at about the same ~20 fps
   with supersampling 4x + double resolution as with 2x and no double resolution.
 - Use Windows' *High performance* power plan (see *Known limitations*).
+- Keep **MULTI-CORE PROCESSING** on (PC GRAPHICS; `multinucleo = 1` in `config\settings.ini`, the default): in a
+  race the vector unit (VU1) and what it sends to the graphics card run on another core alongside the game's logic.
+  Measured on the developer's PC limited like slower CPUs: about +55 % fps in a race with 4 cores and 8 threads at
+  1.7 GHz (a Steam Deck stand-in), +68 % with 2 cores and 4 threads, +12 % like a 15 W handheld; a fast PC already
+  runs at 50 either way. Not tested on a real Steam Deck yet. OFF runs everything on one core, as in earlier
+  versions: switching it off counts from the next race; if the game started with it off, ON applies on restart.
+  `PS2X_VIF1_ASINC=0` or `=1` overrides the file (tests).
 - **Capture and streaming tools** (Sunshine, OBS...): on 1.1.2, with Sunshine open on one player's PC, the graphics
   thread waited for the graphics card on every frame and the menus stuttered. Since 1.1.3 it no longer waits when the
   card falls behind: it skips that frame copy instead. If you still see stutter with a capture or streaming tool
@@ -125,18 +135,23 @@ Dump your own disc: the project will never tell you where to download a game ima
 
 - All PC options are in **OPTIONS > PC OPTIONS** in the main menu, with five pages: **PC GRAPHICS**, **PC DISPLAY**,
   **PC SETTINGS**, **PC CONTROLS** and **PC NETPLAY**. Each page has a DEFAULT VALUES row. Changes are visible at once; ACCEPT saves them to
-  `config\settings.ini`. The race pause menu also has PC GRAPHICS and PHOTO MODE.
+  `config\settings.ini`. The race pause menu also has PC GRAPHICS, PC CONTROLS (in its OPTIONS) and PHOTO MODE.
 - Keys: **F11** fullscreen / window, **F10** aspect, **F12** screenshot, **H** HUD mode, **F8** photo mode. With a
   controller, **R3** enters and leaves photo mode and **L3** shows or hides the help bar. Close the window (X or
   Alt+F4) to quit; Esc never closes the game.
 - Photo mode: left stick moves the camera, right stick turns it, R2/L2 up/down, L1/R1 tilt, d-pad up/down zoom,
   d-pad left/right changes car, △ cycles the race cameras, ○ takes the photo, START returns to the race (keyboard:
   W S A D, R F, arrows, Q E, Z X, TAB, V).
-- Driving controls (**PC CONTROLS**): choose the button for ACCELERATE, BRAKE, GEAR UP, GEAR DOWN and LOOK BEHIND
-  among X, Square, Circle, L1, R1, L2, R2 and Triangle (defaults, as in the original game: X, Square, R2, L2, R1).
-  Choosing a button another action uses swaps them. Triangle is the race camera button: if an action takes it, the
-  camera moves to the button that action leaves free (LOOK BEHIND on Triangle: R1 changes the camera). It applies
-  whenever you drive, in every mode: replays, photo mode, pause and menus keep the usual buttons. Accelerate and brake keep the button's pressure, so analog triggers (RT/LT = R2/L2 on an Xbox
+- Driving controls (**PC CONTROLS**): choose the button for ACCELERATE, BRAKE, GEAR UP, GEAR DOWN, LOOK BEHIND and
+  CAMERA among X, Square, Circle, L1, R1, L2, R2 and Triangle (defaults, as in the original game: X, Square, R2, L2,
+  R1, Triangle). Select an action with X: its button clears ("PRESS A BUTTON...") and the next button you press is
+  its new one; START or 5 seconds without a press keep the old one, and the button you press does nothing else in the
+  menu. If another action had that button, it goes back to its own original button if free or else to the first free
+  one (X, Square, Circle, Triangle, L1, R1, L2, R2). Left and right still go through the buttons, with the same rule.
+  Changes are saved with CONFIRM (the last row); Triangle goes back without saving. A `config\settings.ini` from before CAMERA with an
+  action on Triangle gives the camera the button that action left free (LOOK BEHIND on Triangle: CAMERA on R1). The
+  page is also in the race pause menu, under OPTIONS: the race uses the new buttons when you go back to it (DEFAULT
+  VALUES is only in the main menu). It applies whenever you drive, in every mode: replays, photo mode, pause and menus keep the usual buttons. Accelerate and brake keep the button's pressure, so analog triggers (RT/LT = R2/L2 on an Xbox
   controller) give progressive throttle and brake. Reverse: hold brake with the car stopped. RecompLauncher offers
   the same as "Driving controls" presets. This is separate from `controls.ini`, which maps your physical inputs to
   PS2 buttons.
@@ -295,7 +310,8 @@ sus colores y manejo con mando: sin ventanas superpuestas ni lanzadores.
 
 **Funciones:** 50 fps como el original PAL; supersampling, doble resolución y filtros (FSR 1, CRT, nítido...);
 panorámico 16:9 del propio juego y campo de visión hasta +30 %; DETALLE DE LOS COCHES (REDUCIDO, COMO EN PS2, ALTO,
-MÁXIMO) y DISTANCIA DEL ESCENARIO (COMO EN PS2, LEJOS, MUY LEJOS); modo foto con cámara libre; repeticiones con
+MÁXIMO) y DISTANCIA DEL ESCENARIO (COMO EN PS2, LEJOS, MUY LEJOS); PROCESADOR MULTINÚCLEO (de serie): la carrera
+repartida entre varios núcleos, como en la PS2; modo foto con cámara libre; repeticiones con
 atrás y adelante; fotos en PNG; HUD ocultable; cargas rápidas; IA en 11 niveles; daños también en carreras cortas;
 DualSense, DualShock 4, mandos XInput y teclado; volante G29 como el Driving Force Pro del juego, con fuerza de
 respuesta; pantalla partida y juego en red por IP (experimental); carpeta `mods\`; pruebas automáticas (842 tests y
@@ -312,7 +328,13 @@ jugador: Xeon E5-2687W a 3,0 GHz, unos 20 fps en carrera con la 1.1.2 (la mejora
 ahí). Los jugadores dicen que va bien con Core i5-6600K, Ryzen 5 3400G, Ryzen 5 5600GT con su gráfica integrada,
 Ryzen 5 5500, Ryzen 7 5700X y Xeon E5-2667 v4, entre otros; con problemas en un portátil con Ryzen 5 3500U y 6 GB.
 
-**Rendimiento:** deja el dibujo en GPU (el de serie). El supersampling y la doble resolución solo cargan la tarjeta
+**Rendimiento:** deja PROCESADOR MULTINÚCLEO en SÍ (GRÁFICOS PC; `multinucleo = 1`, el de serie): en carrera, la VU1
+y lo que manda a la gráfica van en otro núcleo a la vez que la lógica del juego. Medido en el PC del desarrollador
+limitado como una CPU más lenta: +55 % de fps en carrera con 4 núcleos y 8 hilos a 1,7 GHz (como una Steam Deck),
++68 % con 2 núcleos y 4 hilos y +12 % como una portátil de 15 W; un PC potente va a 50 igual. Sin probar aún en una
+Steam Deck de verdad. NO lo hace todo en un núcleo, como antes; pasar a NO cuenta desde la siguiente carrera y, si el
+juego arrancó con NO, SÍ se aplica al reiniciar. `PS2X_VIF1_ASINC=0` o `=1` manda sobre el archivo (pruebas). Deja el dibujo en
+GPU (el de serie). El supersampling y la doble resolución solo cargan la tarjeta
 gráfica: con una CPU justa no ayudan. Usa el plan de energía Alto rendimiento. Con programas de captura o streaming
 (Sunshine, OBS...): en la 1.1.2 los menús podían ir a tirones; desde la 1.1.3 el juego ya no espera a la tarjeta
 cuando va retrasada. Si aún ves tirones con uno de ellos abierto, puedes probar (no está confirmado que lo arregle):
@@ -329,7 +351,10 @@ copia los datos con una barra de progreso y arranca; después, a jugar. La ISO s
 basta con **Jugar**; las opciones gráficas y de pantalla también salen en la ficha del juego en el lanzador. Si Windows avisa con SmartScreen ("Windows protegió su PC"), pulsa "Más información" y "Ejecutar de todas
 formas". Vuelca tu propio disco: el proyecto no dice dónde descargar imágenes de juegos ni las distribuye.
 
-**Opciones:** OPCIONES > OPCIONES PC (GRÁFICOS PC, PANTALLA PC, AJUSTES PC, JUEGO EN RED PC). Teclas: F11 pantalla
+**Opciones:** OPCIONES > OPCIONES PC (GRÁFICOS PC, PANTALLA PC, AJUSTES PC, CONTROLES PC, JUEGO EN RED PC); en la
+pausa de la carrera, OPCIONES también tiene GRÁFICOS PC y CONTROLES PC (el botón de acelerar, frenar, subir y bajar de
+marcha, mirar atrás y cambiar la cámara: X en una acción y luego el botón nuevo; si otra lo tenía, pasa al suyo o al
+primero libre; se guarda con ACEPTA, la última fila, y TRIÁNGULO vuelve sin guardar; se nota al volver a la carrera). Teclas: F11 pantalla
 completa, F10 aspecto, F12 foto, H HUD, F8 o R3 modo foto. Todo explicado en `LEEME.txt` dentro del paquete.
 
 **Sonido:** el juego prueba WASAPI, luego DirectSound y luego WinMM, y se queda con el primero que suena;
