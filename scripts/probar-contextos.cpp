@@ -39,6 +39,8 @@ static const Fila kTabla[ps2x::kPortFeatureCount] = {
     {PortFeature::WindowKeys, "F10/F11", "SSSSSSSSSN"},
     {PortFeature::PcControlsCapture, "CONTROLES PC asignar", "SNSNNSNSNN"},
     {PortFeature::ControlsRemap, "reasignacion (CAMARA)", "NNNSNNNNNN"},
+    {PortFeature::OrbitCamera, "camara con el stick derecho", "NNNSNNNNNN"},
+    {PortFeature::TcamTuning, "ajuste de la T-Cam (F1_TCAM_AJUSTE)", "NNNSNNNNNN"},
 };
 static ps2x::GameSample muestra(bool juego, uint32_t servidor, uint32_t repeticion, uint32_t coche, uint32_t aviso,
                                 bool carga = false)

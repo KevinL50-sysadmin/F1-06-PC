@@ -8,6 +8,8 @@
 
 <p align="center"><b>Discord:</b> <a href="https://discord.gg/sSFHTNQsmv">https://discord.gg/sSFHTNQsmv</a></p>
 
+<p align="center"><b>YouTube:</b> <a href="https://www.youtube.com/@f1pcrecomp">https://www.youtube.com/@f1pcrecomp</a> | <b>Trailer:</b> <a href="https://youtu.be/NfTmYC_pbZs">https://youtu.be/NfTmYC_pbZs</a></p>
+
 # F1 06 PC: a native Windows port of Formula One 06 (PS2) by static recompilation
 
 > **Fan project. Not affiliated with, endorsed by or connected to Sony Interactive Entertainment, SCE Studio Liverpool,
@@ -133,8 +135,9 @@ Dump your own disc: the project will never tell you where to download a game ima
 
 ## Controls and options
 
-- All PC options are in **OPTIONS > PC OPTIONS** in the main menu, with five pages: **PC GRAPHICS**, **PC DISPLAY**,
-  **PC SETTINGS**, **PC CONTROLS** and **PC NETPLAY**. Each page has a DEFAULT VALUES row. Changes are visible at once; ACCEPT saves them to
+- All PC options are in **OPTIONS > PC OPTIONS** in the main menu, with six pages: **PC GRAPHICS**, **PC DISPLAY**,
+  **PC SETTINGS**, **PC CONTROLS**, **PC NETPLAY** and **PC SOUND** (audio latency, stereo or mono, audio system and
+  log file; the last two marked "(ON RESTART)"). Each page has a DEFAULT VALUES row. Changes are visible at once; ACCEPT saves them to
   `config\settings.ini`. The race pause menu also has PC GRAPHICS, PC CONTROLS (in its OPTIONS) and PHOTO MODE.
 - Keys: **F11** fullscreen / window, **F10** aspect, **F12** screenshot, **H** HUD mode, **F8** photo mode. With a
   controller, **R3** enters and leaves photo mode and **L3** shows or hides the help bar. Close the window (X or
@@ -155,6 +158,18 @@ Dump your own disc: the project will never tell you where to download a game ima
   controller) give progressive throttle and brake. Reverse: hold brake with the car stopped. RecompLauncher offers
   the same as "Driving controls" presets. This is separate from `controls.ini`, which maps your physical inputs to
   PS2 buttons.
+- Right stick camera (on by default; the RIGHT STICK CAMERA row of PC CONTROLS, `camara_orbital` in
+  `config\settings.ini`, "Right stick camera" in RecompLauncher): while driving, in every mode, the right stick turns
+  the camera: in the chase cameras the view turns where you push (right takes the camera to the car's left side, left
+  to its right side) and back looks behind (the car from the front); in the cockpit, helmet, nose and T-Cam cameras
+  the driver's head looks where you push, up to 90 degrees (45 in the T-Cam), and back is LOOK BEHIND. The turn
+  follows how far you push the stick and the camera goes back by itself when you let go. INVERT RIGHT STICK
+  (`invertir_stick_derecho`, "Invert right stick") swaps left and right in the chase cameras only; the cockpit
+  views never change. LOOK BEHIND, replays and photo mode work as before.
+- Stick dead zone (STICK DEAD ZONE in PC CONTROLS, main menu and race pause; `zona_muerta` in `config\settings.ini`,
+  "Stick dead zone" in RecompLauncher): how far the stick moves before the car steers. AUTO (the default) keeps the
+  `zona_muerta` of `config\controls.ini` (0.15); 0 % to 30 % replaces it for both players, at once. Lower is more
+  responsive; if the car steers by itself with the stick released, raise it.
 - Replays: SELECT pauses, R2 fast-forward (x2, then x4), L2 rewinds (keyboard: K, L, J).
 - Controls are configured in `config\controls.ini` (pad, keyboard, wheel; a `[jugador2]` section for the second
   player). Wheel settings in its `[volante]` section: set `grados_volante` to the rotation configured in G HUB (900
@@ -164,8 +179,8 @@ Dump your own disc: the project will never tell you where to download a game ima
   menu; or `F1-06.exe --invitado`) and does not need the game data. Image
   quality low / medium / high uses about 4 / 8 / 15 Mbit/s. Full details in `README.txt` inside the package (Spanish: `LEEME.txt`).
 - Audio: the game tries WASAPI, then DirectSound, then WinMM, and keeps the first one that really plays (one that
-  opens but stays silent for 1.5 s is skipped). `audio_backend = auto | wasapi | directsound | winmm` in
-  `config\settings.ini` (or the environment variable `PS2X_AUDIO_BACKEND`) puts the chosen one first; the others stay
+  opens but stays silent for 1.5 s is skipped). AUDIO SYSTEM in PC SOUND (on restart), or `audio_backend = auto |
+  wasapi | directsound | winmm` in `config\settings.ini` (or the environment variable `PS2X_AUDIO_BACKEND`) puts the chosen one first; the others stay
   as fallback. The `[audio]` lines in `F1-06.log` say which one opened, its format and whether sound is playing.
   **No sound on Linux (Proton/Wine)?** Try `audio_backend = directsound` or `winmm`, and if it still fails, send
   `F1-06.log` (see [Reporting a problem](#reporting-a-problem)).
@@ -245,6 +260,8 @@ everything stays free for everyone.
 Bug reports are just as valuable: see [Reporting a problem](#reporting-a-problem).
 
 Follow progress and news on X: **https://x.com/KevinLA50**.
+
+Videos on YouTube, on the F1 05 & 06 PC channel: **https://www.youtube.com/@f1pcrecomp**. Trailer: https://youtu.be/NfTmYC_pbZs.
 
 ## Legal notice
 
@@ -351,14 +368,18 @@ copia los datos con una barra de progreso y arranca; después, a jugar. La ISO s
 basta con **Jugar**; las opciones gráficas y de pantalla también salen en la ficha del juego en el lanzador. Si Windows avisa con SmartScreen ("Windows protegió su PC"), pulsa "Más información" y "Ejecutar de todas
 formas". Vuelca tu propio disco: el proyecto no dice dónde descargar imágenes de juegos ni las distribuye.
 
-**Opciones:** OPCIONES > OPCIONES PC (GRÁFICOS PC, PANTALLA PC, AJUSTES PC, CONTROLES PC, JUEGO EN RED PC); en la
+**Opciones:** OPCIONES > OPCIONES PC (GRÁFICOS PC, PANTALLA PC, AJUSTES PC, CONTROLES PC, JUEGO EN RED PC y SONIDO PC:
+latencia, estéreo o mono, sistema de audio y registro, estos dos «(AL REINICIAR)»); en la
 pausa de la carrera, OPCIONES también tiene GRÁFICOS PC y CONTROLES PC (el botón de acelerar, frenar, subir y bajar de
 marcha, mirar atrás y cambiar la cámara: X en una acción y luego el botón nuevo; si otra lo tenía, pasa al suyo o al
-primero libre; se guarda con ACEPTA, la última fila, y TRIÁNGULO vuelve sin guardar; se nota al volver a la carrera). Teclas: F11 pantalla
+primero libre; se guarda con ACEPTA, la última fila, y TRIÁNGULO vuelve sin guardar; se nota al volver a la carrera). Al conducir, el stick derecho gira
+la cámara (en las de persecución la vista gira hacia donde empujas y atrás mira hacia atrás; en el cockpit, la cabeza)
+y al soltarlo vuelve sola; se quita en CONTROLES PC (CÁMARA CON STICK DERECHO) e INVERTIR STICK DERECHO cambia
+izquierda y derecha solo en las de persecución. Teclas: F11 pantalla
 completa, F10 aspecto, F12 foto, H HUD, F8 o R3 modo foto. Todo explicado en `LEEME.txt` dentro del paquete.
 
 **Sonido:** el juego prueba WASAPI, luego DirectSound y luego WinMM, y se queda con el primero que suena;
-`audio_backend = auto | wasapi | directsound | winmm` en `config\settings.ini` (o `PS2X_AUDIO_BACKEND`) pone ese
+SISTEMA DE AUDIO en SONIDO PC (al reiniciar) o `audio_backend = auto | wasapi | directsound | winmm` en `config\settings.ini` (o `PS2X_AUDIO_BACKEND`) pone ese
 primero y deja los otros de respaldo. Las líneas `[audio]` de `F1-06.log` dicen cuál se abrió. ¿Sin sonido en Linux
 (Proton/Wine)? Prueba `audio_backend = directsound` o `winmm` y, si sigue igual, envía `F1-06.log`.
 
@@ -393,6 +414,7 @@ Los fallos que haya que arreglar, mejor en una issue de GitHub.
 **Apoyo:** Ko-fi en **https://ko-fi.com/kevinl50**. Las donaciones apoyan el trabajo del port, las herramientas y, ojalá, futuros
 servidores comunitarios; nunca compran versiones, funciones ni contenido del juego: todo sigue gratis para todos.
 Novedades en X: **https://x.com/KevinLA50**.
+Vídeos en YouTube, en el canal F1 05 & 06 PC: **https://www.youtube.com/@f1pcrecomp**. Tráiler: https://youtu.be/NfTmYC_pbZs.
 
 **Aviso legal:** proyecto de fans independiente y sin ánimo de lucro. *Formula One 06* y las marcas "Formula One",
 "F1", "PlayStation" y relacionadas pertenecen a sus dueños y solo se nombran para describir la compatibilidad. No se

@@ -2849,7 +2849,11 @@ namespace
                                  {"cruz", 3, 6, 14, -1, 0x80}, {"cuadrado", 3, 7, 15, -1, 0x80},
                                  // Stick izquierdo: sin bit digital (bit 8 = ninguno).
                                  {"stick-izq", 2, 8, -1, 6, 0x00}, {"stick-der", 2, 8, -1, 6, 0xFF},
-                                 {"stick-arriba", 2, 8, -1, 7, 0x00}, {"stick-abajo", 2, 8, -1, 7, 0xFF}};
+                                 {"stick-arriba", 2, 8, -1, 7, 0x00}, {"stick-abajo", 2, 8, -1, 7, 0xFF},
+                                 // camara-orbital: stick derecho (byte 4 = X, byte 5 = Y), a tope o a medias.
+                                 {"sd-izq", 2, 8, -1, 4, 0x00}, {"sd-der", 2, 8, -1, 4, 0xFF},
+                                 {"sd-izq-medio", 2, 8, -1, 4, 0x40}, {"sd-der-medio", 2, 8, -1, 4, 0xC0},
+                                 {"sd-arriba", 2, 8, -1, 5, 0x00}, {"sd-abajo", 2, 8, -1, 5, 0xFF}};
 
     const BotonPad *buscarBoton(const std::string &nombre)
     {
@@ -3607,6 +3611,475 @@ namespace
     }
     // F1CONTROLES-PURO-FIN
 
+    // Camara orbital (odd/tasks/camara-orbital.md): el bloque entre F1ORBITA-PURO-INICIO y -FIN solo usa <cmath> y
+    // <cstdint>: scripts/probar-camara.sh lo extrae y lo prueba aparte. Angulos en radianes; positivo = la vista gira
+    // hacia donde se empuja el stick (el signo en el juego lo pone el gancho, mas abajo).
+    // F1ORBITA-PURO-INICIO
+    namespace orbita
+    {
+        constexpr float kPi = 3.14159265358979f;
+        constexpr float kMaximoExterior = kPi;      // S7: hasta ver el coche de frente
+        constexpr float kMaximoCabina = kPi * 0.5f; // S5: la cabeza, hasta ~90 grados
+        // revision-usuario-24nov T6: en la T-Cam (detras del casco, algo a la izquierda) a 90 grados se ve el arco de
+        // seguridad y la toma de aire por dentro (logs/revision/orbita-literal.png): hasta 45.
+        constexpr float kMaximoTcam = kPi * 0.25f;
+        constexpr float kZonaMuerta = 0.12f;        // S7: del eje (-1..1)
+        constexpr float kTau = 0.10f;               // s: constante del suavizado (63 % del camino en 0,1 s)
+        constexpr float kPasoMaximo = 0.25f;        // s: un fotograma mas largo (una carga) cuenta como este
+
+        // El byte de un stick del informe del mando (0 izquierda, 0x80 centro, 255 derecha), de -1 a 1.
+        inline float eje(uint8_t valor)
+        {
+            const float x = (static_cast<float>(valor) - 127.5f) / 127.5f;
+            return x < -1.0f ? -1.0f : (x > 1.0f ? 1.0f : x);
+        }
+
+        // S7: el angulo al que va la camara con el stick en x: 0 en la zona muerta y despues proporcional, hasta
+        // maximo con el stick a tope (sin salto al salir de la zona muerta).
+        inline float objetivo(float x, float maximo)
+        {
+            const float d = x < 0.0f ? -x : x;
+            if (d <= kZonaMuerta)
+                return 0.0f;
+            float t = (d - kZonaMuerta) / (1.0f - kZonaMuerta);
+            if (t > 1.0f)
+                t = 1.0f;
+            return x < 0.0f ? -t * maximo : t * maximo;
+        }
+
+        inline float limitar(float angulo, float maximo)
+        {
+            return angulo < -maximo ? -maximo : (angulo > maximo ? maximo : angulo);
+        }
+
+        // S3/S7: se acerca a objetivo con un suavizado exponencial que no depende de los fotogramas por segundo; muy
+        // cerca, llega del todo (asi al soltar vuelve exactamente detras del coche).
+        inline float suavizar(float actual, float objetivoAngulo, float segundos)
+        {
+            if (!(segundos > 0.0f))
+                return actual;
+            if (segundos > kPasoMaximo)
+                segundos = kPasoMaximo;
+            const float r = actual + (objetivoAngulo - actual) * (1.0f - std::exp(-segundos / kTau));
+            const float falta = objetivoAngulo - r;
+            return (falta < 0.0f ? -falta : falta) < 1.0e-4f ? objetivoAngulo : r;
+        }
+
+        struct Estado // de cada jugador
+        {
+            float angulo = 0.0f;
+        };
+
+        // Un fotograma de la camara: con el boton de mirar atras pulsado, sin giro al momento; si no, hacia el angulo
+        // pedido (objetivoExterior u objetivoCabina) sin pasar del maximo de esta camara.
+        inline void pasoHacia(Estado &e, float objetivoAngulo, float maximo, float segundos, bool mirandoAtras)
+        {
+            if (mirandoAtras)
+            {
+                e.angulo = 0.0f;
+                return;
+            }
+            e.angulo = suavizar(limitar(e.angulo, maximo), limitar(objetivoAngulo, maximo), segundos);
+        }
+
+        // El de antes (camara-orbital T2): hacia el angulo del stick (x de -1 a 1).
+        inline void paso(Estado &e, float x, float maximo, float segundos, bool mirandoAtras)
+        {
+            pasoHacia(e, objetivo(x, maximo), maximo, segundos, mirandoAtras);
+        }
+
+        // revision-usuario-24nov T6 (S4): el stick literal. x de -1 (izquierda) a 1 (derecha) e y de -1 (atras) a 1
+        // (adelante). Exteriores: la camara va hacia donde se empuja: izquierda = al lado izquierdo del coche (+90),
+        // derecha = al derecho (-90), atras = mira hacia atras (180, el coche de frente), adelante = detras (0); el
+        // angulo crece con la inclinacion (S7, zona muerta en el radio). Con el stick atras y la camara ya a un lado
+        // (actual), sigue por ese lado aunque x tiemble alrededor de 0. invertido: izquierda y derecha al reves (como
+        // antes de T6); atras sigue mirando atras.
+        constexpr float kSectorAtras = kPi * 0.75f;
+        inline float objetivoExterior(float x, float y, bool invertido, float actual)
+        {
+            const float r = std::sqrt(x * x + y * y);
+            if (!(r > kZonaMuerta))
+                return 0.0f;
+            float t = (r - kZonaMuerta) / (1.0f - kZonaMuerta);
+            if (t > 1.0f)
+                t = 1.0f;
+            float direccion = std::atan2(invertido ? x : -x, y);
+            const float d = direccion < 0.0f ? -direccion : direccion;
+            if (d > kSectorAtras && (actual > 1.0e-3f || actual < -1.0e-3f))
+                direccion = actual > 0.0f ? d : -d;
+            return direccion * t;
+        }
+
+        // De cabina (cockpit, encima del casco, morro y T-Cam): la cabeza mira hacia el stick (derecha = +), hasta 90.
+        inline float objetivoCabina(float x, bool invertido, float maximo = kMaximoCabina)
+        {
+            const float a = objetivo(x, maximo);
+            return invertido ? -a : a;
+        }
+
+        // camara-orbital T5 (S8): si el giro va invertido (izquierda y derecha al reves que el stick literal de
+        // objetivoExterior) en esta camara. Persecucion: invertido de serie, como al principio (camara-orbital T2,
+        // antes de revision-usuario-24nov T6: stick a la derecha = la vista gira a la derecha y la camara pasa al lado
+        // izquierdo del coche); invertir_stick_derecho = 1 (opcion) la deja literal. De cabina (cockpit, encima del
+        // casco, morro y T-Cam): siempre literal (la cabeza mira hacia el stick); la opcion no la cambia.
+        inline bool invertidoDe(bool exterior, bool opcion)
+        {
+            return exterior && !opcion;
+        }
+
+        // El giro maximo de cada camara: exteriores 180 (S7), de cabina 90 (S5), la T-Cam 45.
+        inline float maximoDe(bool exterior, bool tcam)
+        {
+            return exterior ? kMaximoExterior : (tcam ? kMaximoTcam : kMaximoCabina);
+        }
+
+        // De cabina, el stick atras (mas atras que a un lado, desde la mitad) es el mirar atras del juego (R1): la
+        // cabeza no gira 180.
+        inline bool miraAtrasCabina(float x, float y)
+        {
+            return y <= -0.5f && -y >= (x < 0.0f ? -x : x);
+        }
+
+        // Gira v alrededor del eje unitario a (Rodrigues): v cos + (a x v) sen + a (a . v) (1 - cos).
+        inline void girar(float v[3], const float a[3], float angulo)
+        {
+            if (angulo == 0.0f)
+                return;
+            const float c = std::cos(angulo), s = std::sin(angulo);
+            const float punto = a[0] * v[0] + a[1] * v[1] + a[2] * v[2];
+            const float cruz[3] = {a[1] * v[2] - a[2] * v[1], a[2] * v[0] - a[0] * v[2], a[0] * v[1] - a[1] * v[0]};
+            for (int i = 0; i < 3; ++i)
+                v[i] = v[i] * c + cruz[i] * s + a[i] * punto * (1.0f - c);
+        }
+
+        // El marco de la camara del juego (vista + 0x90: filas derecha, arriba, delante y posicion, con w) girado como
+        // un solido alrededor de la recta por pivote con direccion eje: las tres filas giran y la posicion da la
+        // vuelta al pivote (exteriores: el coche; cockpit: el ojo, que no se mueve).
+        inline void girarMarco(float m[16], const float pivote[3], const float a[3], float angulo)
+        {
+            if (angulo == 0.0f)
+                return;
+            for (int fila = 0; fila < 3; ++fila)
+                girar(m + 4 * fila, a, angulo);
+            float p[3] = {m[12] - pivote[0], m[13] - pivote[1], m[14] - pivote[2]};
+            girar(p, a, angulo);
+            for (int i = 0; i < 3; ++i)
+                m[12 + i] = pivote[i] + p[i];
+        }
+
+        struct Mando // lo que el gancho guarda del informe del mando de cada jugador (scePadRead, hilo del EE)
+        {
+            float eje = 0.0f;   // stick derecho, -1 izquierda .. 1 derecha
+            float ejeY = 0.0f;  // stick derecho, -1 atras .. 1 adelante (revision T6)
+            bool atras = false; // mirar atras pulsado
+            bool libre = false; // conduciendo: el angulo sigue al stick
+            bool pausa = false; // carrera en pausa: la camara se queda como esta
+            bool leido = false;
+        };
+
+        // Un informe del mando (scePadRead con datos, v0 != 0). conduciendo: el coche del jugador en carrera, sin
+        // pausa, repeticion, modo foto ni aviso que espere una pulsacion (controles::activa): en el garaje de los libres
+        // o al acabar, el stick ya no gira (verificacion de v130, A1). servidor: pause.server_state() (3 = pausa).
+        // stickY: el byte 5 del informe (0 arriba/adelante, 255 abajo/atras).
+        inline void leer(Mando &m, uint8_t stickX, uint8_t stickY, bool r1, bool conduciendo, bool partida,
+                         uint32_t servidor)
+        {
+            m.eje = eje(stickX);
+            m.ejeY = -eje(stickY);
+            m.atras = r1;
+            m.libre = conduciendo;
+            m.pausa = partida && servidor == 3u;
+            m.leido = true;
+        }
+
+        inline void leer(Mando &m, uint8_t stickX, bool r1, bool conduciendo, bool partida, uint32_t servidor)
+        {
+            leer(m, stickX, 0x80u, r1, conduciendo, partida, servidor);
+        }
+
+        // scePadRead sin datos (v0 = 0, mando desconectado): el stick y R1 en reposo, asi la camara vuelve sola
+        // (verificacion de v130, A2); lo demas, como estaba.
+        inline void sinDatos(Mando &m)
+        {
+            m.eje = 0.0f;
+            m.ejeY = 0.0f;
+            m.atras = false;
+        }
+
+        // A1: la camara de un jugador (su angulo y la vista anotada) se olvida sin partida o con el servidor fuera de
+        // la carrera (0 y 6: al salir o reiniciar desde la pausa), para que la siguiente empiece detras del coche y
+        // ninguna otra camara caiga en la vista vieja; en marcha (4) y en pausa (3) se queda.
+        inline bool olvidar(bool partida, uint32_t servidor)
+        {
+            return !partida || (servidor != 3u && servidor != 4u);
+        }
+    }
+    // F1ORBITA-PURO-FIN
+
+    // Camara de TV, la T-Cam de 2006 (odd/tasks/camara-tv.md T2, S1, S2): el bloque entre F1TCAM-PURO-INICIO y -FIN solo
+    // usa <cmath>, <cstdint>, <cstdio>, <cstdlib> y <cstring>: scripts/probar-tcam.sh lo extrae y lo prueba aparte. El
+    // tipo 9 (a bordo ancha: rigido, con la vibracion y las banderas del 2, sin uso en los coches del jugador) hace de
+    // ranura (camara-tv L5): va en la lista del triangulo detras del 2 y, en la copia de la pila de su definicion, se
+    // pone como en las tomas de TV de 2006 (revision-usuario-24nov T5, S1): detras, encima y algo a la izquierda del ojo
+    // del piloto de su equipo (tipo 3, el cockpit), mirando hacia delante por encima del casco. La capsula de TV del
+    // juego (tipo 7, la de mirar atras) queda delante del casco: desde ahi no se veia (camara-tv L6).
+    // F1TCAM-PURO-INICIO
+    namespace tcam
+    {
+        constexpr float kPi = 3.14159265358979f;
+        constexpr uint32_t kTipo = 9u;         // la ranura de la T-Cam
+        constexpr uint32_t kTipoAnterior = 2u; // va detras de la de encima del casco: 2, 9 (T-Cam), 3, 4, 1, 0
+        constexpr uint32_t kTipoOjo = 3u;      // el ojo del piloto de cada equipo (cockpit): la T-Cam va detras y encima
+
+        // func_1F9920(objeto, coche, lista, 1): la 0 (triangulo, objeto de modos + 0x3C0) y la 4 (+ 0x160) son
+        // [1, 0, 2, 3, 4]; las demas (1 [10, 9, 8], 2 PlayerCam, 3 mirar atras, 5 [2]) no cambian.
+        inline bool listaConTcam(uint32_t lista) { return lista == 0u || lista == 4u; }
+
+        // revision-usuario-24nov S10/T9: en pantalla partida no hay T-Cam en ninguna lista (no cabe en media pantalla).
+        // Al montar las listas (func_1F9920) el recuento de jugadores (*0x3FE5BC + 0x3C) aun vale 0 (el global se pone
+        // despues: logs/revision/explorar-split-e2), asi que manda el modo elegido en el menu principal (multijugador,
+        // de graph.outcome: modoDelMenu); el recuento, 2 o mas, tambien la quita. 0 cuenta como un jugador.
+        inline bool conTcam(uint32_t lista, uint32_t jugadores, bool multijugador)
+        {
+            return listaConTcam(lista) && !multijugador && jugadores <= 1u;
+        }
+
+        // graph.outcome del menu principal: "MultiPlayer" 1 (pantalla partida, tambien con el invitado en red),
+        // "SinglePlayer" 0 (GP, campeonato, contrarreloj, carrera rapida); cualquier otro -1 (el modo no cambia).
+        inline bool mismoTexto(const char *a, const char *b)
+        {
+            for (; *a != '\0' && *a == *b; ++a, ++b)
+            {
+            }
+            return *a == *b;
+        }
+        inline int modoDelMenu(const char *suceso)
+        {
+            if (mismoTexto(suceso, "MultiPlayer"))
+                return 1;
+            if (mismoTexto(suceso, "SinglePlayer"))
+                return 0;
+            return -1;
+        }
+
+        // Mete el tipo 9 detras del 2 si cabe (n < capacidad: sin pedir memoria) y no esta. indice (objeto + 0x80):
+        // sigue en el mismo tipo; si la preferencia guardada del jugador es 9 (func_1FB240 no la encontro y dio 0), la
+        // T-Cam. Devuelve si la ha metido; si no, nada cambia.
+        inline bool insertar(uint32_t tipos[], uint32_t &n, uint32_t capacidad, uint32_t &indice, uint32_t preferido)
+        {
+            uint32_t detras = n;
+            for (uint32_t i = 0; i < n; ++i)
+            {
+                if (tipos[i] == kTipo)
+                    return false;
+                if (tipos[i] == kTipoAnterior && detras == n)
+                    detras = i;
+            }
+            if (detras == n || n >= capacidad)
+                return false;
+            const uint32_t sitio = detras + 1u;
+            for (uint32_t i = n; i > sitio; --i)
+                tipos[i] = tipos[i - 1u];
+            tipos[sitio] = kTipo;
+            ++n;
+            if (indice < n - 1u)
+            {
+                if (preferido == kTipo)
+                    indice = sitio;
+                else if (indice >= sitio)
+                    ++indice;
+            }
+            return true;
+        }
+
+        struct Ajuste
+        {
+            // m sobre el ojo del piloto (tipo 3): +x derecha, +y arriba, +z adelante. Elegidos en revision-usuario-24nov
+            // T5 con las retransmisiones de 2006 (build/camara-tv/referencias; mosaicos logs/revision/tcam-*.png): el
+            // casco asoma abajo, algo a la derecha del centro; el morro en el eje y las dos ruedas delanteras enteras.
+            // Mas atras (z = -0,35) el arco de seguridad de Ferrari y Super Aguri ya entra en la imagen, y desde -0,42
+            // la camara cae dentro de la toma de aire (logs/revision/explorar-tcam-*-v3, -v6).
+            float x = -0.08f, y = 0.24f, z = -0.30f;
+            float cabeceo = -13.0f;             // grados, negativo = hacia abajo (horizonte al ~30 % desde arriba)
+            float fov = 64.0f;                  // grados, vertical (las tomas 4:3: ruedas delanteras grandes y enteras)
+            float cerca = 0.10f;                // m, plano cercano (corto: se ve la parte de arriba del casco)
+            float paso = 0.01f;                 // m por pulsacion de la herramienta (1 o 5 cm)
+        };
+
+        inline float entre(float v, float minimo, float maximo) { return v < minimo ? minimo : (v > maximo ? maximo : v); }
+
+        inline void limitar(Ajuste &a)
+        {
+            a.x = entre(a.x, -1.0f, 1.0f);
+            a.y = entre(a.y, -1.0f, 1.0f);
+            a.z = entre(a.z, -1.0f, 1.0f);
+            a.cabeceo = entre(a.cabeceo, -60.0f, 30.0f);
+            a.fov = entre(a.fov, 20.0f, 120.0f);
+            a.cerca = entre(a.cerca, 0.01f, 1.0f);
+            a.paso = a.paso > 0.03f ? 0.05f : 0.01f;
+        }
+
+        // La copia de la pila de la definicion (16 palabras: ojo +0x00, objetivo +0x10, medio FOV vertical en radianes
+        // +0x20, plano cercano +0x24, ... bandera +0x3C) del tipo de la lista: si es 9, ojo = el del piloto (ancla, la
+        // definicion del tipo 3 del equipo) + el ajuste + el desplazamiento global del juego, *(0x4A3200); objetivo a 1 m
+        // hacia delante (+z) con el cabeceo (+
+        // *(0x4A3210)), FOV y plano cercano; las w y +0x28..+0x3C, como estaban. Los demas tipos, sin tocar.
+        inline bool definir(uint32_t tipo, float def[16], const float ancla[16], const float ojoGlobal[3],
+                            const float objetivoGlobal[3], const Ajuste &a)
+        {
+            if (tipo != kTipo)
+                return false;
+            for (int i = 0; i < 3; ++i)
+                if (!std::isfinite(ancla[i]) || !std::isfinite(ojoGlobal[i]) || !std::isfinite(objetivoGlobal[i]))
+                    return false;
+            const float c = a.cabeceo * kPi / 180.0f;
+            const float ojo[3] = {ancla[0] + a.x, ancla[1] + a.y, ancla[2] + a.z};
+            const float delante[3] = {0.0f, std::sin(c), std::cos(c)};
+            for (int i = 0; i < 3; ++i)
+            {
+                def[i] = ojo[i] + ojoGlobal[i];
+                def[4 + i] = ojo[i] + delante[i] + objetivoGlobal[i];
+            }
+            def[8] = a.fov * 0.5f * kPi / 180.0f;
+            def[9] = a.cerca;
+            return true;
+        }
+
+        // revision-usuario-24nov T8 (S9): ajuste por equipo, solo en los coches que no se parecian a su toma de 2006 (el
+        // casco casi no se veia y se veian mucho manos y volante): sobre la base (Ajuste{}, aprobada en 63d231e), mas
+        // baja para que el casco ocupe la parte de abajo y tape el volante. El equipo sale del ojo del piloto (tipo 3) de
+        // la tabla de su coche, distinto en los 11 (registros [f1-06:tcam]); un ojo desconocido (otra tabla) no es de
+        // ningun equipo y se queda con la base. Mas atras de -0,32 el arco o la toma de aire entran con la cabeza a 45
+        // grados; con la cabeza a 45 grados a la derecha Ferrari ya ve su arco con la base (mosaicos m-cabeza-* de
+        // build/revision/tcam, logs/revision/tcam8-*.png).
+        constexpr int kRenault = 0, kMclaren = 1, kFerrari = 2, kToyota = 3, kWilliams = 4, kHonda = 5, kRedBull = 6,
+                      kBmw = 7, kMidland = 8, kToroRosso = 9, kSuperAguri = 10, kEquipos = 11;
+
+        inline int equipoDelOjo(const float ojo[3])
+        {
+            static const float kOjos[kEquipos][3] = {
+                {-0.000999f, 0.736095f, 0.413802f}, {-0.001588f, 0.717157f, 0.505051f},
+                {-0.000539f, 0.707556f, 0.360606f}, {-0.00065f, 0.701324f, 0.359696f},
+                {-0.000893f, 0.724651f, 0.397264f}, {-0.001249f, 0.737986f, 0.452488f},
+                {4e-06f, 0.751993f, 0.428212f},     {-0.000979f, 0.682629f, 0.410743f},
+                {0.0f, 0.711398f, 0.500397f},       {-0.000999f, 0.786095f, 0.443802f},
+                {-0.000717f, 0.74269f, 0.370129f}};
+            for (int e = 0; e < kEquipos; ++e)
+            {
+                bool igual = true;
+                for (int i = 0; i < 3; ++i)
+                    igual = igual && std::fabs(ojo[i] - kOjos[e][i]) <= 1e-3f; // NaN: falso
+                if (igual)
+                    return e;
+            }
+            return -1;
+        }
+
+        // La base mas el desplazamiento del equipo (m y grados); los equipos que no estan, la base tal cual.
+        inline Ajuste ajusteDeEquipo(int equipo)
+        {
+            struct Desplazamiento
+            {
+                int equipo;
+                float y, z, cabeceo;
+            };
+            static const Desplazamiento kTabla[] = {
+                {kFerrari, -0.04f, 0.0f, 1.0f},   // y 0,20, cabeceo -12: el casco abajo a la derecha, como en la TV
+                {kToyota, -0.04f, 0.0f, 1.0f},    // y 0,20, cabeceo -12: el casco abajo, el volante casi tapado
+                {kWilliams, -0.07f, 0.0f, 3.0f},  // y 0,17, cabeceo -10: el casco abajo en el centro-derecha
+                {kRedBull, -0.04f, -0.02f, 1.0f}, // y 0,20, z -0,32, cabeceo -12: el casco abajo a la derecha
+            };
+            Ajuste a;
+            for (const Desplazamiento &d : kTabla)
+                if (d.equipo == equipo)
+                {
+                    a.y += d.y;
+                    a.z += d.z;
+                    a.cabeceo += d.cabeceo;
+                }
+            return a;
+        }
+
+        // Herramienta de ajuste (F1_TCAM_AJUSTE=1): teclado numerico 8/2 arriba/abajo, 4/6 izquierda/derecha, 7/9
+        // adelante/atras, 1/3 cabeceo abajo/arriba, +/- FOV, * paso 1/5 cm, 5 los de partida (0 guarda: en el gancho).
+        enum class Tecla
+        {
+            Arriba, Abajo, Izquierda, Derecha, Adelante, Atras, CabeceoAbajo, CabeceoArriba, FovMas, FovMenos, Paso,
+            Reiniciar
+        };
+
+        inline void pulsar(Ajuste &a, Tecla t)
+        {
+            switch (t)
+            {
+            case Tecla::Arriba: a.y += a.paso; break;
+            case Tecla::Abajo: a.y -= a.paso; break;
+            case Tecla::Izquierda: a.x -= a.paso; break;
+            case Tecla::Derecha: a.x += a.paso; break;
+            case Tecla::Adelante: a.z += a.paso; break;
+            case Tecla::Atras: a.z -= a.paso; break;
+            case Tecla::CabeceoAbajo: a.cabeceo -= 1.0f; break;
+            case Tecla::CabeceoArriba: a.cabeceo += 1.0f; break;
+            case Tecla::FovMas: a.fov += 1.0f; break;
+            case Tecla::FovMenos: a.fov -= 1.0f; break;
+            case Tecla::Paso: a.paso = a.paso > 0.03f ? 0.01f : 0.05f; break;
+            case Tecla::Reiniciar: a = Ajuste{}; break;
+            }
+            limitar(a);
+        }
+
+        // tcam.ini: lineas "clave = valor" (x, y, z, cabeceo, fov, cerca, paso); '#' o ';' comentario. Solo cambia las
+        // claves que trae con un numero; devuelve si ha leido alguna.
+        inline bool leerIni(const char *texto, Ajuste &a)
+        {
+            static const char *const kClaves[7] = {"x", "y", "z", "cabeceo", "fov", "cerca", "paso"};
+            float *const valores[7] = {&a.x, &a.y, &a.z, &a.cabeceo, &a.fov, &a.cerca, &a.paso};
+            bool alguna = false;
+            for (const char *p = texto; p != nullptr && *p != '\0';)
+            {
+                const char *fin = std::strchr(p, '\n');
+                const size_t largo = fin != nullptr ? static_cast<size_t>(fin - p) : std::strlen(p);
+                char linea[128];
+                const size_t n = largo < sizeof(linea) - 1u ? largo : sizeof(linea) - 1u;
+                std::memcpy(linea, p, n);
+                linea[n] = '\0';
+                p = fin != nullptr ? fin + 1 : nullptr;
+                char *igual = std::strchr(linea, '=');
+                if (linea[0] == '#' || linea[0] == ';' || igual == nullptr)
+                    continue;
+                *igual = '\0';
+                char *clave = linea;
+                while (*clave == ' ' || *clave == '\t')
+                    ++clave;
+                char *finClave = igual;
+                while (finClave > clave && (finClave[-1] == ' ' || finClave[-1] == '\t'))
+                    *--finClave = '\0';
+                char *resto = nullptr;
+                const float v = std::strtof(igual + 1, &resto);
+                if (resto == igual + 1 || !std::isfinite(v))
+                    continue;
+                for (int k = 0; k < 7; ++k)
+                    if (std::strcmp(clave, kClaves[k]) == 0)
+                    {
+                        *valores[k] = v;
+                        alguna = true;
+                    }
+            }
+            limitar(a);
+            return alguna;
+        }
+
+        inline int escribirIni(char *texto, size_t tam, const Ajuste &a)
+        {
+            return std::snprintf(texto, tam,
+                                 "# T-Cam (F1_TCAM_AJUSTE=1): x/y/z en m sobre el ojo del piloto (tipo 3),\n"
+                                 "# cabeceo en grados (negativo = abajo), fov vertical en grados, cerca en m.\n"
+                                 "x = %.3f\ny = %.3f\nz = %.3f\ncabeceo = %.1f\nfov = %.1f\ncerca = %.3f\npaso = %.2f\n",
+                                 a.x, a.y, a.z, a.cabeceo, a.fov, a.cerca, a.paso);
+        }
+    }
+    // F1TCAM-PURO-FIN
+
     namespace controles
     {
         const char *const kNombres[kBotones] = {"cruz", "cuadrado", "circulo", "l1", "r1", "l2", "r2", "triangulo"};
@@ -3892,6 +4365,135 @@ namespace
         }
     }
 
+    // Camara orbital (odd/tasks/camara-orbital.md T2): lo que el gancho de la camara (orbitaCamara, mas abajo) necesita
+    // del mando de cada jugador, tomado en scePadRead tras las pulsaciones de prueba (el guion mueve el stick como el
+    // jugador): el stick derecho (byte 4 del informe), el boton de mirar atras del juego (R1 tras la reasignacion) y si
+    // se conduce. Mientras se conduce con la opcion encendida el juego ve el stick derecho en reposo (bytes 4 y 5 =
+    // 0x80): no lo usa en sus configuraciones (camara-orbital L4), pero asi ninguna de ellas gira y mueve a la vez.
+    void olvidarOrbita(int puerto); // mas abajo, con la camara de cada jugador
+    bool orbitaDeCabina(int puerto); // la camara de conduccion del jugador es de cabina (bandera 0)
+
+    namespace orbitaJuego
+    {
+        using Mando = orbita::Mando; // hilo del EE (scePadRead y las funciones de la camara)
+        Mando g_mando[2];
+
+        // settings.ini camara_orbital (sin la clave: 1), releida cada segundo (CONTROLES PC la cambia en caliente).
+        bool activada()
+        {
+            static double s_leidoEn = -1.0e9;
+            static bool s_activada = true;
+            const double ahora = segundosDesdeArranque();
+            if (ahora - s_leidoEn < 1.0)
+                return s_activada;
+            s_leidoEn = ahora;
+            bool activa = true;
+            bool hay = false;
+#if defined(PS2X_ENABLE_DEBUG_UI)
+            float valor = 1.0f;
+            if (PS2OptionsMenu::gameOptionNumber("camara_orbital", valor))
+            {
+                activa = valor >= 0.5f;
+                hay = true;
+            }
+#endif
+            if (!hay)
+                if (const char *variable = std::getenv("PS2X_CAMARA_ORBITAL"))
+                    activa = variable[0] != '0';
+            if (activa != s_activada)
+                std::cout << "[f1-06:orbita] t=" << ahora << " camara con el stick derecho "
+                          << (activa ? "encendida" : "apagada") << std::endl;
+            s_activada = activa;
+            return activa;
+        }
+
+        // revision-usuario-24nov T6 (S4): settings.ini invertir_stick_derecho (sin la clave: 0), releida cada segundo
+        // como camara_orbital. camara-orbital T5 (S8): solo cambia las de persecucion (orbita::invertidoDe): 0, como
+        // al principio; 1, literal.
+        bool invertida()
+        {
+            static double s_leidoEn = -1.0e9;
+            static bool s_invertida = false;
+            const double ahora = segundosDesdeArranque();
+            if (ahora - s_leidoEn < 1.0)
+                return s_invertida;
+            s_leidoEn = ahora;
+            bool invertir = false;
+            bool hay = false;
+#if defined(PS2X_ENABLE_DEBUG_UI)
+            float valor = 0.0f;
+            if (PS2OptionsMenu::gameOptionNumber("invertir_stick_derecho", valor))
+            {
+                invertir = valor >= 0.5f;
+                hay = true;
+            }
+#endif
+            if (!hay)
+                if (const char *variable = std::getenv("PS2X_INVERTIR_STICK_DERECHO"))
+                    invertir = variable[0] == '1';
+            if (invertir != s_invertida)
+                std::cout << "[f1-06:orbita] t=" << ahora << " invertir stick derecho " << (invertir ? "1" : "0")
+                          << ": persecucion " << (invertir ? "literal" : "como al principio")
+                          << ", cabina literal" << std::endl;
+            s_invertida = invertir;
+            return invertir;
+        }
+
+        // revision-usuario-24nov T6 (S7): la guarda de contexto (ps2_port_context.h, OrbitCamera: solo en carrera),
+        // con lo mismo que decide si se conduce.
+        bool permitida(const controles::Conduccion &c)
+        {
+            ps2x::GameSample muestra;
+            muestra.game = c.partida;
+            muestra.server = c.servidor;
+            muestra.replay = c.repeticion;
+            muestra.car = c.coche;
+            muestra.notice = c.aviso;
+            return ps2x::portFeatureAllowed(ps2x::PortFeature::OrbitCamera,
+                                            ps2x::portContext(ps2x::classifyGame(muestra), c.foto, false));
+        }
+
+        void informe(uint8_t *rdram, uint32_t puerto, uint32_t datos)
+        {
+            if (puerto > 1u)
+                return;
+            const controles::Conduccion c = controles::conduciendo(rdram, puerto);
+            Mando &m = g_mando[puerto];
+            const bool r1 = (rdram[(datos + 3u) & PS2_RAM_MASK] & (1u << 3)) == 0u; // R1 del juego, activo a 0
+            orbita::leer(m, rdram[(datos + 4u) & PS2_RAM_MASK], rdram[(datos + 5u) & PS2_RAM_MASK], r1,
+                         c.activo && permitida(c), c.partida, c.servidor);
+            if (orbita::olvidar(c.partida, c.servidor))
+                olvidarOrbita(static_cast<int>(puerto));
+            if (m.libre && activada())
+            {
+                rdram[(datos + 4u) & PS2_RAM_MASK] = 0x80u;
+                rdram[(datos + 5u) & PS2_RAM_MASK] = 0x80u;
+                // T6: en las de cabina el stick atras es el mirar atras del juego (R1 tras la reasignacion, el boton y
+                // su presion), como si se pulsara.
+                if (!m.atras && orbitaDeCabina(static_cast<int>(puerto)) && orbita::miraAtrasCabina(m.eje, m.ejeY))
+                {
+                    rdram[(datos + 3u) & PS2_RAM_MASK] &= static_cast<uint8_t>(~(1u << 3));
+                    rdram[(datos + 18u) & PS2_RAM_MASK] = 0xFFu;
+                    m.atras = true;
+                    static double s_registro = -1.0;
+                    const double ahora = segundosDesdeArranque();
+                    if (ahora - s_registro >= 1.0)
+                    {
+                        s_registro = ahora;
+                        std::cout << "[f1-06:orbita] t=" << ahora << " jugador " << puerto + 1
+                                  << " stick derecho atras en una de cabina: mirar atras del juego" << std::endl;
+                    }
+                }
+            }
+        }
+
+        void sinInforme(uint32_t puerto)
+        {
+            if (puerto <= 1u)
+                orbita::sinDatos(g_mando[puerto]);
+        }
+    }
+
     namespace volante
     {
         void espejo(const uint8_t *rdram, uint32_t datos);
@@ -3920,7 +4522,12 @@ namespace
         if (puerto != 0u)
         {
             if (GPR_U32(ctx, 2) != 0u)
+            {
                 controles::capturaEnInforme(rdram, puerto, datos, ahora); // S6: tambien el mando 2
+                orbitaJuego::informe(rdram, puerto, datos);             // camara-orbital: el stick del jugador 2
+            }
+            else
+                orbitaJuego::sinInforme(puerto); // verificacion de v130, A2
             return;
         }
         for (PulsacionProgramada &p : g_pulsaciones)
@@ -3940,7 +4547,12 @@ namespace
             }
         }
         if (GPR_U32(ctx, 2) != 0u)
+        {
             controles::capturaEnInforme(rdram, puerto, datos, ahora); // S6: la fila que espera un boton
+            orbitaJuego::informe(rdram, puerto, datos);             // camara-orbital: tras el guion, como el jugador
+        }
+        else
+            orbitaJuego::sinInforme(puerto); // verificacion de v130, A2
         volante::espejo(rdram, datos); // F1_VOLANTE_FALSO: el volante del juego sigue a este mando
     }
 
@@ -5675,6 +6287,454 @@ namespace
         ctx->pc = GPR_U32(ctx, 31);
     }
 
+    // Camara de TV, la T-Cam de 2006 (odd/tasks/camara-tv.md T2, S1, S2; bloque puro tcam). (a) Al volver
+    // func_1F9920(objeto, coche, lista, 1) con la lista 0 (el triangulo) o la 4, el tipo 9 entra detras del 2 si cabe
+    // en el vector objeto + 0x114 (fin + 0x118, capacidad + 0x120; en la carrera, 5 de 8): el triangulo queda 2, 9, 3,
+    // 4, 1, 0. El indice elegido (+ 0x80, que func_1FB240 acaba de buscar por la preferencia guardada del jugador,
+    // *(0x3FE588) + *(coche + 0x24) * 0x78 + 8) sigue en su tipo; con la preferencia 9, la T-Cam. (b) En func_1FC1B8
+    // (la rigida; el gancho de la orbita llama a tcamCopia antes de anotar su vista) de esos objetos con el tipo 9: la
+    // copia de la pila de la definicion (a1, la de func_1FB470) toma el ojo del piloto (tipo 3) del mismo equipo con
+    // el desplazamiento de tcam::Ajuste (detras, encima y algo a la izquierda, como en la TV de 2006: revision T5),
+    // mirando hacia delante con el cabeceo, el FOV y el plano cercano de tcam::Ajuste.
+    // Las 11 tablas del juego no se tocan. La orbita la gira como una de cabina (bandera 0) y la vibracion es la del
+    // tipo 2 (func_1FBA18). F1_TCAM_AJUSTE=1 (solo pruebas): el teclado numerico la mueve, 0 guarda tcam.ini junto a
+    // settings.ini y tcam.ini se relee si cambia (asi un guion la ajusta sin teclado); [f1-06:tcam] en cada cambio.
+    constexpr uint32_t kListasCamara = 0x001F9920u;
+    constexpr uint32_t kPreferenciasCamara = 0x003FE588u;
+    constexpr uint32_t kDesplazamientoOjo = 0x004A3200u, kDesplazamientoObjetivo = 0x004A3210u;
+    PS2Runtime::RecompiledFunction g_tcamListasOriginal = nullptr;
+    std::set<uint32_t> g_tcamModos; // objetos de modos con la T-Cam en su lista (hilo del EE)
+    tcam::Ajuste g_tcamAjuste;      // sin F1_TCAM_AJUSTE, siempre el de partida
+    std::atomic<bool> g_tcamMultijugador{false}; // T9: el ultimo modo del menu principal fue MultiPlayer
+
+    void tcamListas(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        if (ctx->pc != kListasCamara)
+        {
+            g_tcamListasOriginal(rdram, ctx, runtime);
+            return;
+        }
+        const uint32_t objeto = GPR_U32(ctx, 4), coche = GPR_U32(ctx, 5), lista = GPR_U32(ctx, 6);
+        const uint32_t vuelta = GPR_U32(ctx, 31);
+        g_tcamListasOriginal(rdram, ctx, runtime);
+        // Como el despachador, hasta que vuelve: el codigo traducido puede volver a medias en un punto de control.
+        for (int paso = 0; paso < 1000000 && ctx->pc != vuelta && ctx->pc != 0u && !runtime->isStopRequested(); ++paso)
+            runtime->lookupFunction(ctx->pc)(rdram, ctx, runtime);
+        if (ctx->pc != vuelta || !punteroEe(objeto))
+            return;
+        const uint32_t global = leer32(rdram, kGlobalCarrera);
+        const uint32_t jugadores = punteroEe(global) ? leer32(rdram, global + 0x3Cu) : 0u;
+        const bool multijugador = g_tcamMultijugador.load();
+        if (!tcam::conTcam(lista, jugadores, multijugador))
+        {
+            if (tcam::listaConTcam(lista) && g_tcamModos.count(objeto) == 0u)
+                std::cout << "[f1-06:tcam] t=" << segundosDesdeArranque() << " pantalla partida ("
+                          << (multijugador ? "MultiPlayer" : "recuento") << ", " << jugadores
+                          << " jugadores): sin T-Cam en la lista " << lista << std::endl;
+            g_tcamModos.erase(objeto);
+            return;
+        }
+        const uint32_t inicio = leer32(rdram, objeto + 0x114u), fin = leer32(rdram, objeto + 0x118u);
+        const uint32_t capacidad = leer32(rdram, objeto + 0x120u);
+        if (!punteroEe(inicio) || fin < inicio || capacidad < fin || (fin - inicio) % 4u != 0u ||
+            (capacidad - inicio) / 4u > 32u)
+            return;
+        uint32_t tipos[32] = {};
+        uint32_t n = (fin - inicio) / 4u;
+        const uint32_t cabe = (capacidad - inicio) / 4u;
+        for (uint32_t i = 0; i < n; ++i)
+            tipos[i] = leer32(rdram, inicio + 4u * i);
+        const uint32_t preferencias = leer32(rdram, kPreferenciasCamara);
+        const uint32_t jugador = punteroEe(coche) ? leer32(rdram, coche + 0x24u) : 0xFFFFFFFFu;
+        const uint32_t preferido = punteroEe(preferencias) && jugador < 64u
+                                       ? leer32(rdram, preferencias + jugador * 0x78u + 8u)
+                                       : 0xFFFFFFFFu;
+        uint32_t indice = leer32(rdram, objeto + 0x80u);
+        const uint32_t antes = indice, nAntes = n;
+        std::ostringstream texto;
+        for (uint32_t i = 0; i < n; ++i)
+            texto << (i != 0u ? ", " : "") << tipos[i];
+        if (tcam::insertar(tipos, n, cabe, indice, preferido))
+        {
+            for (uint32_t i = 0; i < n; ++i)
+                escribirPalabra(rdram, inicio + 4u * i, tipos[i]);
+            escribirPalabra(rdram, objeto + 0x118u, inicio + 4u * n);
+            escribirPalabra(rdram, objeto + 0x80u, indice);
+        }
+        bool conTcam = false;
+        for (uint32_t i = 0; i < n; ++i)
+            conTcam = conTcam || tipos[i] == tcam::kTipo;
+        if (conTcam)
+            g_tcamModos.insert(objeto);
+        else
+            g_tcamModos.erase(objeto);
+        std::cout << "[f1-06:tcam] t=" << segundosDesdeArranque() << " lista " << lista << " del objeto 0x" << std::hex
+                  << objeto << std::dec << ": [" << texto.str() << "] (" << nAntes << " de " << cabe << ")"
+                  << (n != nAntes ? " + T-Cam detras del 2" : conTcam ? " (ya con la T-Cam)" : " sin la T-Cam (no cabe o sin el 2)")
+                  << "; indice " << antes << " -> " << indice << ", preferencia del jugador " << preferido << std::endl;
+    }
+
+    // F1_TCAM_AJUSTE=1: la herramienta de ajuste (sin la variable no lee teclas ni archivos).
+    namespace tcamHerramienta
+    {
+        bool activa()
+        {
+            static const bool s_activa = []
+            {
+                const char *valor = std::getenv("F1_TCAM_AJUSTE");
+                return valor != nullptr && std::strcmp(valor, "1") == 0;
+            }();
+            return s_activa;
+        }
+
+        std::filesystem::path archivo()
+        {
+            const std::filesystem::path carpeta = ps2x::userConfigDirectory();
+            std::error_code error;
+            return (carpeta.empty() ? std::filesystem::current_path(error) : carpeta) / "tcam.ini";
+        }
+
+        void anotar(const char *motivo)
+        {
+            const tcam::Ajuste &a = g_tcamAjuste;
+            std::cout << "[f1-06:tcam] t=" << segundosDesdeArranque() << " ajuste (" << motivo << "): x " << a.x << " y "
+                      << a.y << " z " << a.z << " cabeceo " << a.cabeceo << " fov " << a.fov << " cerca " << a.cerca
+                      << " paso " << a.paso << std::endl;
+        }
+
+        void guardar()
+        {
+            char texto[512];
+            const int largo = tcam::escribirIni(texto, sizeof(texto), g_tcamAjuste);
+            const std::filesystem::path ruta = archivo();
+            std::ofstream salida(ruta, std::ios::binary | std::ios::trunc);
+            if (largo > 0 && salida)
+                salida.write(texto, std::min<int>(largo, static_cast<int>(sizeof(texto)) - 1));
+            std::cout << "[f1-06:tcam] t=" << segundosDesdeArranque() << " guardado en " << ps2x::pathForLog(ruta)
+                      << (salida ? "" : " (no se pudo escribir)") << std::endl;
+        }
+
+        // Cada fotograma de la T-Cam: tcam.ini si cambia (cada 0,25 s; el archivo manda: lo que no trae, de partida) y
+        // las teclas del teclado numerico (al pulsarlas).
+        void paso()
+        {
+            // revision-usuario-24nov T6 (S7): solo conduciendo (ps2_port_context.h, TcamTuning).
+            if (!activa() || !ps2x::portAllows(ps2x::PortFeature::TcamTuning))
+                return;
+            static bool s_avisado = false;
+            static double s_mirado = -1.0;
+            static std::filesystem::file_time_type s_fecha{};
+            static bool s_conFecha = false;
+            const double t = segundosDesdeArranque();
+            if (!s_avisado)
+            {
+                s_avisado = true;
+                std::cout << "[f1-06:tcam] herramienta de ajuste (F1_TCAM_AJUSTE=1): teclado numerico 8/2 4/6 7/9 "
+                             "1/3 +/- * 5, 0 guarda; archivo "
+                          << ps2x::pathForLog(archivo()) << std::endl;
+            }
+            if (t - s_mirado >= 0.25)
+            {
+                s_mirado = t;
+                std::error_code error;
+                const std::filesystem::path ruta = archivo();
+                const auto fecha = std::filesystem::last_write_time(ruta, error);
+                if (!error && (!s_conFecha || fecha != s_fecha))
+                {
+                    s_fecha = fecha;
+                    s_conFecha = true;
+                    std::ifstream entrada(ruta, std::ios::binary);
+                    const std::string texto((std::istreambuf_iterator<char>(entrada)), std::istreambuf_iterator<char>());
+                    tcam::Ajuste nuevo;
+                    if (tcam::leerIni(texto.c_str(), nuevo))
+                    {
+                        g_tcamAjuste = nuevo;
+                        anotar("tcam.ini");
+                    }
+                }
+            }
+            struct Tecla
+            {
+                int tecla;
+                int accion; // tcam::Tecla, o -1: guardar
+            };
+            static const Tecla kTeclas[] = {
+                {KEY_KP_8, static_cast<int>(tcam::Tecla::Arriba)},
+                {KEY_KP_2, static_cast<int>(tcam::Tecla::Abajo)},
+                {KEY_KP_4, static_cast<int>(tcam::Tecla::Izquierda)},
+                {KEY_KP_6, static_cast<int>(tcam::Tecla::Derecha)},
+                {KEY_KP_7, static_cast<int>(tcam::Tecla::Adelante)},
+                {KEY_KP_9, static_cast<int>(tcam::Tecla::Atras)},
+                {KEY_KP_1, static_cast<int>(tcam::Tecla::CabeceoAbajo)},
+                {KEY_KP_3, static_cast<int>(tcam::Tecla::CabeceoArriba)},
+                {KEY_KP_ADD, static_cast<int>(tcam::Tecla::FovMas)},
+                {KEY_KP_SUBTRACT, static_cast<int>(tcam::Tecla::FovMenos)},
+                {KEY_KP_MULTIPLY, static_cast<int>(tcam::Tecla::Paso)},
+                {KEY_KP_5, static_cast<int>(tcam::Tecla::Reiniciar)},
+                {KEY_KP_0, -1}};
+            constexpr size_t kCuantas = sizeof(kTeclas) / sizeof(kTeclas[0]);
+            static bool s_antes[kCuantas] = {};
+            for (size_t i = 0; i < kCuantas; ++i)
+            {
+                const bool pulsada = IsKeyDown(kTeclas[i].tecla);
+                if (pulsada && !s_antes[i])
+                {
+                    if (kTeclas[i].accion < 0)
+                        guardar();
+                    else
+                    {
+                        tcam::pulsar(g_tcamAjuste, static_cast<tcam::Tecla>(kTeclas[i].accion));
+                        anotar("teclado");
+                    }
+                }
+                s_antes[i] = pulsada;
+            }
+        }
+    }
+
+    // (b) Desde el gancho de func_1FC1B8(modo, definicion, vista), antes de la funcion del juego.
+    void tcamCopia(uint8_t *rdram, uint32_t modo, uint32_t definicion)
+    {
+        static bool s_activa = false;
+        if (g_tcamModos.empty() || g_tcamModos.count(modo) == 0u)
+            return;
+        const uint32_t indice = leer32(rdram, modo + 0x80u), lista = leer32(rdram, modo + 0x114u);
+        const uint32_t fin = leer32(rdram, modo + 0x118u), tabla = leer32(rdram, modo + 0x110u);
+        const uint32_t tipo =
+            punteroEe(lista) && indice < 32u && lista + 4u * indice < fin ? leer32(rdram, lista + 4u * indice) : 0xFFFFFFFFu;
+        if (tipo != tcam::kTipo)
+        {
+            s_activa = false;
+            return;
+        }
+        // Solo la copia de la pila: nunca la tabla del equipo (14 tipos de 64 bytes).
+        if (!punteroEe(tabla) || !punteroEe(definicion) || (definicion + 64u > tabla && definicion < tabla + 14u * 64u))
+            return;
+        tcamHerramienta::paso();
+        float def[16], capsula[16], ojoGlobal[3], objetivoGlobal[3];
+        for (uint32_t i = 0; i < 16u; ++i)
+        {
+            def[i] = leerFloat(rdram, definicion + 4u * i);
+            capsula[i] = leerFloat(rdram, tabla + tcam::kTipoOjo * 64u + 4u * i);
+        }
+        for (uint32_t i = 0; i < 3u; ++i)
+        {
+            ojoGlobal[i] = leerFloat(rdram, kDesplazamientoOjo + 4u * i);
+            objetivoGlobal[i] = leerFloat(rdram, kDesplazamientoObjetivo + 4u * i);
+        }
+        // T8 (S9): sin la herramienta, el ajuste del equipo (el de su ojo del piloto); con F1_TCAM_AJUSTE=1, el de la
+        // herramienta tal cual (x/y/z sobre el ojo del piloto del coche que se lleva, sin la tabla por equipo).
+        const int equipo = tcam::equipoDelOjo(capsula);
+        const tcam::Ajuste ajuste = tcamHerramienta::activa() ? g_tcamAjuste : tcam::ajusteDeEquipo(equipo);
+        if (!tcam::definir(tipo, def, capsula, ojoGlobal, objetivoGlobal, ajuste))
+            return;
+        for (uint32_t i = 0; i < 10u; ++i)
+            std::memcpy(rdram + ((definicion + 4u * i) & PS2_RAM_MASK), &def[i], 4u);
+        if (!s_activa)
+        {
+            s_activa = true;
+            std::cout << "[f1-06:tcam] t=" << segundosDesdeArranque() << " T-Cam del objeto 0x" << std::hex << modo
+                      << " (tabla 0x" << tabla << std::dec << "): ojo del piloto (" << capsula[0] << ", " << capsula[1]
+                      << ", " << capsula[2] << ") -> (" << def[0] << ", " << def[1] << ", " << def[2] << ") objetivo ("
+                      << def[4] << ", " << def[5] << ", " << def[6] << ") cabeceo " << ajuste.cabeceo << " fov "
+                      << ajuste.fov << " cerca " << ajuste.cerca << " equipo " << equipo
+                      << (tcamHerramienta::activa() ? " (herramienta)" : "") << std::endl;
+        }
+    }
+
+    // Camara orbital (odd/tasks/camara-orbital.md T2, S1-S5, S7). La camara de conduccion de cada jugador (su objeto de
+    // modos: *(jugador + 0x94)[2] + 0x3C0) se calcula cada fotograma en func_1FB470(modo, vista): la definicion del tipo
+    // de camara (*(modo + 0x110) + tipo * 64, tipo = (*(modo + 0x114))[*(modo + 0x80)]) se copia a la pila y, segun su
+    // bandera + 0x3C, func_1FC840(modo, definicion, vista) (1: la de persecucion, con muelle) o func_1FC1B8 (0: rigida,
+    // pegada al coche; con la vibracion de la cabina de func_1FBA18) escriben el marco de la camara en vista + 0x90
+    // (filas derecha, arriba y delante con w = 0 y la posicion con w = 1), y func_1FB470 lo deja en vista + 0x90 con el
+    // zoom de la velocidad. Despues el metodo 0x1169E0 copia ese marco a su pila y llama a func_2C5948(camara = vista +
+    // 0x120, copia, ...), que hace la matriz de vista y el descarte (como el modo foto, camaraModoFoto). El gancho de las
+    // dos funciones solo anota a la entrada la vista de la camara de conduccion de cada jugador (no la de PlayerCam de
+    // la repeticion) y si es exterior (bandera 1) o de cabina (0); orbitaVista gira la copia en func_2C5948, sin tocar
+    // el estado del juego (el muelle de la de persecucion sigue como iba, el sonido y los retrovisores no cambian).
+    // Exteriores (persecucion cercana y lejana, tipos 0 y 1): el marco da la vuelta al coche (*(*(modo + 0x14) + 0x20) +
+    // 0xD0) alrededor de la vertical del mundo, hasta 180 grados; las rigidas (cockpit, tipo 3; encima del casco, 2; morro,
+    // 4): la cabeza gira alrededor del eje arriba del coche (+ 0xB0) sin mover el ojo, hasta 90 grados (logs/camara/diag2).
+    // Fuera de la repeticion y del modo foto; con la carrera en pausa el angulo se queda; con mirar atras pulsado, 0 (al
+    // soltar vuelve suave). [f1-06:orbita] con cada camara nueva (indice, tipo, bandera, ojo y objetivo de su definicion)
+    // y, girando, cada segundo; F1_ORBITA_DIAG=1, las camaras de func_2C5948 que no son de un jugador.
+    constexpr uint32_t kCamaraRigida = 0x001FC1B8u, kCamaraMuelle = 0x001FC840u;
+    constexpr uint32_t kOrbitaFunciones[2] = {kCamaraRigida, kCamaraMuelle};
+    constexpr uint32_t kOrbitaCamaraEnVista = 0x120u;
+    constexpr float kOrbitaSentido = 1.0f; // positivo: la vista gira hacia donde se empuja el stick (logs/camara/diag2)
+    PS2Runtime::RecompiledFunction g_orbitaOriginal[2] = {};
+
+    struct OrbitaCamara // de cada jugador, hilo del EE
+    {
+        orbita::Estado estado;
+        std::chrono::steady_clock::time_point ultimo{};
+        bool conTiempo = false;
+        bool exterior = false;
+        uint32_t vista = 0u, modo = 0u, indice = 0xFFFFFFFFu, tipo = 0xFFFFFFFFu, bandera = 0xFFFFFFFFu;
+        double registro = 0.0;
+    };
+    OrbitaCamara g_orbitaCamara[2];
+
+    // Verificacion de v130, A1: el angulo y la vista anotada de un jugador, como al arrancar (fuera de la carrera; ver
+    // orbita::olvidar). El objeto de modos y la camara vista (indice, tipo, bandera) se quedan para el registro.
+    void olvidarOrbita(int puerto)
+    {
+        if (puerto < 0 || puerto > 1)
+            return;
+        OrbitaCamara &o = g_orbitaCamara[puerto];
+        o.estado = {};
+        o.vista = 0u;
+        o.conTiempo = false;
+    }
+
+    bool orbitaDeCabina(int puerto)
+    {
+        return puerto >= 0 && puerto <= 1 && g_orbitaCamara[puerto].vista != 0u && !g_orbitaCamara[puerto].exterior;
+    }
+
+    // El jugador (0 o 1) cuya camara de conduccion usa el objeto de modos modo; -1 si no es de ninguno.
+    int jugadorDeModo(const uint8_t *rdram, uint32_t modo)
+    {
+        const uint32_t global = leer32(rdram, kGlobalCarrera);
+        const uint32_t jugadores = punteroEe(global) ? leer32(rdram, global + 0x34u) : 0u;
+        if (!punteroEe(jugadores) || !punteroEe(modo))
+            return -1;
+        const uint32_t cuantos = std::min<uint32_t>(leer32(rdram, global + 0x3Cu), 2u);
+        for (uint32_t i = 0; i < std::max<uint32_t>(cuantos, 1u); ++i)
+        {
+            const uint32_t jugador = leer32(rdram, jugadores + 4u * i);
+            if (punteroEe(jugador) && camarasJugador(rdram, jugador).modo == modo)
+                return static_cast<int>(i);
+        }
+        return -1;
+    }
+
+    template <int N>
+    void orbitaCamara(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        const uint32_t modo = GPR_U32(ctx, 4), definicion = GPR_U32(ctx, 5), vista = GPR_U32(ctx, 6);
+        if constexpr (N == 0)
+            if (ctx->pc == kCamaraRigida)
+                tcamCopia(rdram, modo, definicion); // camara-tv T2: la T-Cam en la copia de la pila, antes de todo
+        const int puerto = ctx->pc == kOrbitaFunciones[N] ? jugadorDeModo(rdram, modo) : -1;
+        if (puerto >= 0 && punteroEe(vista))
+        {
+            OrbitaCamara &o = g_orbitaCamara[puerto];
+            const uint32_t indice = leer32(rdram, modo + 0x80u);
+            const uint32_t lista = leer32(rdram, modo + 0x114u);
+            const uint32_t tipo = punteroEe(lista) ? leer32(rdram, lista + 4u * indice) : 0xFFFFFFFFu;
+            const uint32_t bandera = leer32(rdram, definicion + 0x3Cu);
+            if (o.modo != modo)
+                o.estado = {}; // A1: otro objeto de modos (otra carrera): empieza detras del coche
+            o.vista = vista;
+            o.modo = modo;
+            o.exterior = N == 1;
+            if (o.indice != indice || o.tipo != tipo || o.bandera != bandera)
+            {
+                o.indice = indice;
+                o.tipo = tipo;
+                o.bandera = bandera;
+                float d[3];
+                for (uint32_t i = 0; i < 3u; ++i)
+                    d[i] = leerFloat(rdram, definicion + 4u * i);
+                std::cout << "[f1-06:orbita] t=" << segundosDesdeArranque() << " jugador " << puerto + 1 << " camara "
+                          << indice << " tipo " << tipo << " bandera " << bandera << " ("
+                          << (o.exterior ? "exterior: alrededor del coche" : "cockpit: la cabeza") << ") ojo (" << d[0]
+                          << ", " << d[1] << ", " << d[2] << ") objetivo (" << leerFloat(rdram, definicion + 0x10u)
+                          << ", " << leerFloat(rdram, definicion + 0x14u) << ", " << leerFloat(rdram, definicion + 0x18u)
+                          << ") vista 0x" << std::hex << vista << std::dec << std::endl;
+            }
+        }
+        g_orbitaOriginal[N](rdram, ctx, runtime);
+    }
+
+    // En func_2C5948(camara, matriz, ...) (camaraCarrera, fuera del modo foto): la copia de la matriz de la vista de la
+    // camara de conduccion de un jugador (camara = vista + 0x120: el metodo 0x1169E0 copia vista + 0x90 a su pila y pasa
+    // vista + 0x80 + 0xA0), girada. Aqui y no al salir de func_1FC840: el codigo traducido de esa funcion puede volver a
+    // medias y acabar despues sin el gancho (logs/camara/diag3: el marco se escribia despues).
+    void orbitaVista(uint8_t *rdram, R5900Context *ctx)
+    {
+        const uint32_t camara = GPR_U32(ctx, 4), direccion = GPR_U32(ctx, 5);
+        int puerto = -1;
+        for (int p = 0; p < 2; ++p)
+            if (g_orbitaCamara[p].vista != 0u && camara == g_orbitaCamara[p].vista + kOrbitaCamaraEnVista)
+                puerto = p;
+        static const bool s_diag = std::getenv("F1_ORBITA_DIAG") != nullptr;
+        if (puerto < 0)
+        {
+            static uint32_t s_otras = 0u;
+            if (s_diag && g_orbitaCamara[0].vista != 0u && (s_otras++ % 200u) == 0u)
+                std::cout << "[f1-06:orbita] diag otra camara 0x" << std::hex << camara << " (vista del jugador 1 0x"
+                          << g_orbitaCamara[0].vista << ")" << std::dec << std::endl;
+            return;
+        }
+        OrbitaCamara &o = g_orbitaCamara[puerto];
+        const orbitaJuego::Mando &mando = orbitaJuego::g_mando[puerto];
+        const double t = segundosDesdeArranque();
+        const auto ahora = std::chrono::steady_clock::now();
+        const float segundos = o.conTiempo ? std::chrono::duration<float>(ahora - o.ultimo).count() : 0.0f;
+        o.ultimo = ahora;
+        o.conTiempo = true;
+        if (!orbitaJuego::activada())
+        {
+            o.estado.angulo = 0.0f;
+            return;
+        }
+        const bool tcamVista = !o.exterior && o.tipo == tcam::kTipo && g_tcamModos.count(o.modo) != 0u;
+        const float maximo = orbita::maximoDe(o.exterior, tcamVista);
+        // revision-usuario-24nov T6 (S4): atras mira hacia atras. camara-orbital T5 (S8): persecucion, izquierda y
+        // derecha como al principio (literal con invertir_stick_derecho = 1); de cabina, la cabeza mira hacia el
+        // stick siempre.
+        const bool invertido = orbita::invertidoDe(o.exterior, orbitaJuego::invertida());
+        float hacia = 0.0f;
+        if (mando.libre)
+            hacia = o.exterior ? orbita::objetivoExterior(mando.eje, mando.ejeY, invertido, o.estado.angulo)
+                               : orbita::objetivoCabina(mando.eje, invertido, maximo);
+        if (!mando.pausa)
+            orbita::pasoHacia(o.estado, hacia, maximo, segundos, mando.libre && mando.atras);
+        if (o.estado.angulo == 0.0f)
+            return;
+        const uint32_t coche = leer32(rdram, leer32(rdram, o.modo + 0x14u) + 0x20u);
+        if (!punteroEe(coche))
+            return;
+        float m[16];
+        for (uint32_t i = 0; i < 16u; ++i)
+            m[i] = leerFloat(rdram, direccion + 4u * i);
+        float pivote[3], eje[3] = {0.0f, 1.0f, 0.0f};
+        if (o.exterior)
+            for (uint32_t i = 0; i < 3u; ++i)
+                pivote[i] = leerFloat(rdram, coche + 0xD0u + 4u * i);
+        else
+        {
+            for (uint32_t i = 0; i < 3u; ++i)
+            {
+                pivote[i] = m[12 + i];
+                eje[i] = leerFloat(rdram, coche + 0xB0u + 4u * i);
+            }
+            const float largo = std::sqrt(eje[0] * eje[0] + eje[1] * eje[1] + eje[2] * eje[2]);
+            if (!(largo > 0.5f && largo < 2.0f))
+                return;
+            for (float &e : eje)
+                e /= largo;
+        }
+        if (!std::isfinite(pivote[0]) || !std::isfinite(pivote[1]) || !std::isfinite(pivote[2]))
+            return;
+        orbita::girarMarco(m, pivote, eje, kOrbitaSentido * o.estado.angulo);
+        for (uint32_t i = 0; i < 16u; ++i)
+            std::memcpy(rdram + ((direccion + 4u * i) & PS2_RAM_MASK), &m[i], 4u);
+        if (t - o.registro >= 1.0)
+        {
+            o.registro = t;
+            std::cout << "[f1-06:orbita] t=" << t << " jugador " << puerto + 1 << " angulo "
+                      << o.estado.angulo * 180.0f / orbita::kPi << " stick " << mando.eje << " " << mando.ejeY
+                      << (invertido ? " (invertido)" : "")
+                      << (mando.atras ? " (mirar atras)" : "") << (mando.pausa ? " (pausa)" : "") << " camara en ("
+                      << m[12] << ", " << m[13] << ", " << m[14] << ") pivote (" << pivote[0] << ", " << pivote[1] << ", "
+                      << pivote[2] << ")" << std::endl;
+        }
+    }
+
     // F1_CAMARA_DIAG=1: [f1-06:camaras] con quien llama al metodo siguiente del contenedor (0x2FBAB0), de PlayerCam
     // (0x2FC078) y de la camara de conduccion (0x1FD458).
     constexpr uint32_t kSiguientesCamara[] = {0x002FBAB0u, 0x002FC078u, 0x001FD458u};
@@ -6108,6 +7168,8 @@ namespace
         }
         ctx->f[12] = ps2x::widenedCameraFov(ctx->f[12], porcentaje);
         camaraModoFoto(rdram, ctx);
+        if (ctx->pc == kCamaraCarrera && !ps2x::photoModeActive())
+            orbitaVista(rdram, ctx); // camara-orbital T2
         g_camaraCarreraOriginal(rdram, ctx, runtime);
     }
 
@@ -6697,7 +7759,7 @@ namespace
     // "ps2x:<opcion>" el valor de la opcion (ps2x::menuOptionNumber) y "ps2x:<opcion>", v la cambia en caliente (sobre el
     // modelo de PS2OptionsMenu: PS2OptionsMenu::setGameOptionNumber, aplicado en el siguiente fotograma); "ps2x:pagina"[, v]
     // dice si DisplaySettings abre nuestras filas (1 GRAFICOS PC, 2 AJUSTES PC, 3 PANTALLA PC, 4 JUEGO EN RED PC, 5 la
-    // lista OPCIONES PC que lleva a las otras, 6 CONTROLES PC) o las del juego (0); "ps2x:abrir" toma los valores que F11/F10 hayan cambiado y "ps2x:guardar" escribe settings.ini (las
+    // lista OPCIONES PC que lleva a las otras, 6 CONTROLES PC, 7 SONIDO PC) o las del juego (0); "ps2x:abrir" toma los valores que F11/F10 hayan cambiado y "ps2x:guardar" escribe settings.ini (las
     // claves de PANTALLA PC y JUEGO EN RED PC, en puentePantallaPc y puenteJuegoEnRed). Las demas claves van a la funcion
     // original.
     // F1_OPCIONES_JUEGO=0 lo desactiva (los trozos se cargan tal cual).
@@ -6725,10 +7787,10 @@ if Menu and Menu.addMenuItem then
       if llamada then llamada(m) end
     end)
     local titulo = "PC OPTIONS"
-    local nota = "The PC's graphics, display, settings, controls and netplay."
+    local nota = "The PC's graphics, display, settings, controls, netplay and sound."
     if game.language() == game.spanish then
       titulo = "OPCIONES PC"
-      nota = "Gr\195\161ficos, pantalla, ajustes, controles y juego en red del PC."
+      nota = "Gr\195\161ficos, pantalla, ajustes, controles, juego en red y sonido del PC."
     end
     return anadir(self, i, titulo, salida, nota, function() G("ps2x:pagina", 5) end)
   end
@@ -6884,7 +7946,7 @@ if Menu and Menu.customActivate and Menu.pauseCustomActivate and Menu.insertItem
   local filaPc = 1
   local botones = Menu.mButtonAdjustFunc
   local trozos = {[2] = "=ps2x:ajustes-pc", [3] = "=ps2x:pantalla-pc", [4] = "=ps2x:juego-en-red", [5] = "=ps2x:opciones-pc",
-    [6] = "=ps2x:controles-pc"}
+    [6] = "=ps2x:controles-pc", [7] = "=ps2x:sonido-pc"}
 
   -- El menu recuerda la fila elegida; al pasar a una pagina con menos filas (de la 10 de AJUSTES PC a las 6 del
   -- juego) onActivate indexaria una fila que no existe: al cambiar de pagina se empieza por la primera.
@@ -6939,9 +8001,9 @@ if Menu and Menu.customActivate and Menu.pauseCustomActivate and Menu.insertItem
     fila("supersampling", "SUPERSAMPLING", {{"X1", 1}, {"X2", 2}, {"X4", 4}, {"X8", 8}, {"X16", 16}},
       T("Bordes m\195\161s suaves. Cuanto m\195\161s alto, m\195\161s trabajo para la tarjeta gr\195\161fica.",
         "Smoother edges. The higher, the more work for the graphics card."))
-    fila("alta_resolucion", T("DOBLE RESOLUCI\195\147N", "DOUBLE RESOLUTION"), onoff,
-      T("La imagen con el doble de ancho y de alto. Necesita supersampling X4 o m\195\161s.",
-        "The picture at twice the width and height. Needs supersampling X4 or more."))
+    fila("alta_resolucion", T("RESOLUCI\195\147N", "RESOLUTION"), {{"PS2", 0}, {"2X", 1}, {"4X", 2}},
+      T("2X: el doble de ancho y alto (supersampling X4 o m\195\161s). 4X: cuatro veces; pide supersampling X16 (lo sube) y cuesta m\195\161s (copia una imagen mayor cada fotograma).",
+        "2X: twice the width and height (supersampling X4 or more). 4X: four times; needs supersampling X16 (raises it) and costs more (copies a bigger picture every frame)."))
     fila("vsync", T("SINCRONIZACI\195\147N VERTICAL", "VERTICAL SYNC"), onoff,
       T("La imagen cambia al ritmo del monitor, sin cortes. El juego va a la misma velocidad.",
         "The picture changes with the monitor, without tearing. The game runs at the same speed."))
@@ -6977,6 +8039,10 @@ if Menu and Menu.customActivate and Menu.pauseCustomActivate and Menu.insertItem
       if espanol() then return "CONTROLES PC" end
       return "PC CONTROLS"
     end
+    if n == 7 then
+      if espanol() then return "SONIDO PC" end
+      return "PC SOUND"
+    end
     if espanol() then return "GR\195\129FICOS PC" end
     return "PC GRAPHICS"
   end
@@ -6999,10 +8065,15 @@ if Menu and Menu.customActivate and Menu.pauseCustomActivate and Menu.insertItem
     for n = 1, table.getn(filas) do
       i = self:insertItem(i, filas[n][1], filas[n][2])
     end
-    -- Caben 9 filas: con mas, mas juntas en el mismo alto (se deshace al volver a activar el menu).
+    -- Caben 9 filas: con mas, mas juntas en el mismo alto (se deshace al volver a activar el menu). En la pausa el
+    -- alto es el del dialogo (gDimensionDefs.dialogMenuSpacingY, que pone ClassInfoDialog.onActivate).
     if table.getn(filas) > 9 then
-      espaciado = espaciado or self.mMenuSpacingY
-      self.mMenuSpacingY = espaciado * 8 / (table.getn(filas) - 1)
+      if pausa and gDimensionDefs and gDimensionDefs.dialogMenuSpacingY then
+        self.mMenuSpacingY = gDimensionDefs.dialogMenuSpacingY * 8 / (table.getn(filas) - 1)
+      else
+        espaciado = espaciado or self.mMenuSpacingY
+        self.mMenuSpacingY = espaciado * 8 / (table.getn(filas) - 1)
+      end
     end
     self:onActivate()
     -- lanzamiento-1.2.0 S5: onActivate deja cada fila lista para cambiar (setState: mLastUpdate = os.time() - 2), y
@@ -7018,11 +8089,13 @@ if Menu and Menu.customActivate and Menu.pauseCustomActivate and Menu.insertItem
     -- revision-usuario-24nov S5: en la pausa, el dialogo (ClassInfoDialog.onActivate) pone el borde derecho de las
     -- filas en el suyo despues de Menu:onActivate(); al rehacer solo se llamaba a este, y las filas nuevas se quedaban
     -- con el de la pantalla entera (los recuadros se iban a la derecha). Mismo borde que el dialogo.
-    if pausa and rehaciendo and gDimensionDefs then
-      local d = gDimensionDefs
-      local borde = (d.screenWidth - d.pauseDialogWidth) * 0.5 + d.pauseDialogWidth - d.dialogTextHorizantalBuffer * 2
-      for k = 1, table.getn(filas) do filas[k][1]:setItemPositionX(borde) end
-    end
+    if pausa and rehaciendo then Menu.ps2xBordePausa() end
+  end
+  Menu.ps2xBordePausa = function()
+    if not gDimensionDefs or not filas then return end
+    local d = gDimensionDefs
+    local borde = (d.screenWidth - d.pauseDialogWidth) * 0.5 + d.pauseDialogWidth - d.dialogTextHorizantalBuffer * 2
+    for k = 1, table.getn(filas) do filas[k][1]:setItemPositionX(borde) end
   end
 
   local activar = Menu.customActivate
@@ -7043,7 +8116,7 @@ if Menu and Menu.customActivate and Menu.pauseCustomActivate and Menu.insertItem
       self.mPreviousMenuItem = fila
     end
     rehacer = false
-    recordada = n == 1 or n == 2 or n == 3 or n == 4 or n == 6
+    recordada = n == 1 or n == 2 or n == 3 or n == 4 or n == 6 or n == 7
     principal = recordada or n == 5
     if n == 5 then self.mButtonAdjustFunc = gNavigationButtons.setSelectBack else self.mButtonAdjustFunc = botones end
     if principal then
@@ -7074,6 +8147,23 @@ if Menu and Menu.customActivate and Menu.pauseCustomActivate and Menu.insertItem
     self.mMenuTitle = "MEN_DS"
     if Dialog then Dialog.mDialogTitle = localised.string("MEN_DS") end
     return activarPausa(self)
+  end
+  -- opciones-nativas T1: el dialogo de la pausa (Dialog.onCustomActivate) llama a pauseCustomActivate y despues a
+  -- ClassInfoDialog.onActivate, que vuelve a poner mMenuSpacingY = gDimensionDefs.dialogMenuSpacingY y recoloca las
+  -- filas con el: con mas de 9 (CONTROLES PC, 10 con ACEPTA) la ultima tapaba la barra de abajo (CONFIRM/RESTABL.).
+  -- Despues se vuelven a juntar como en pagina y se recolocan, con el borde derecho del dialogo.
+  if Dialog and Dialog.onActivate then
+    Menu.ps2xActivarDialogo = Dialog.onActivate
+    Dialog.onActivate = function(self)
+      local r = Menu.ps2xActivarDialogo(self)
+      if self.mBody == Menu and filas ~= nil and table.getn(filas) > 9 and gDimensionDefs
+        and gDimensionDefs.dialogMenuSpacingY then
+        Menu.mMenuSpacingY = gDimensionDefs.dialogMenuSpacingY * 8 / (table.getn(filas) - 1)
+        Menu:onActivate()
+        Menu.ps2xBordePausa()
+      end
+      return r
+    end
   end
   -- animacion-paginas-pc T1 (como F1 05 opciones-pc T8b): el cambio de pagina dentro del nodo lleva la transicion del
   -- juego, que el motor solo hace al cambiar de nodo (onTransitionIn/Out: Menu:onTransition y draw.alphafade en
@@ -7240,14 +8330,17 @@ return function(fila, T, onoff, lista)
     T("Pantalla del PC: forma de la imagen, tama\195\177o de la ventana y dibujo de los gr\195\161ficos (al reiniciar).",
       "PC display: picture shape, window size and graphics renderer (on restart)."))
   boton(2, T("AJUSTES PC", "PC SETTINGS"),
-    T("Ajustes del PC: v\195\173deos de inicio, latencia y sonido mono, vibraci\195\179n, daltonismo y tecla de foto.",
-      "PC settings: intro videos, audio latency, mono sound, vibration, colour blindness filter and photo key."))
+    T("Ajustes del PC: v\195\173deos de inicio, vibraci\195\179n, daltonismo, teclas de foto y del HUD, cargas r\195\161pidas y campo de visi\195\179n.",
+      "PC settings: intro videos, vibration, colour blindness filter, photo and HUD keys, fast loading and field of view."))
   boton(6, T("CONTROLES PC", "PC CONTROLS"),
-    T("Controles del PC: el bot\195\179n de acelerar, frenar, subir y bajar de marcha, mirar atr\195\161s y cambiar la c\195\161mara al conducir.",
-      "PC controls: the buttons to accelerate, brake, shift up, shift down, look behind and change the camera when driving."))
+    T("Controles del PC: los botones de conducir (acelerar, frenar, marchas, mirar atr\195\161s, c\195\161mara), la c\195\161mara con el stick derecho y la zona muerta del stick.",
+      "PC controls: the driving buttons (accelerate, brake, gears, look behind, camera), the right stick camera and the stick dead zone."))
   boton(4, T("JUEGO EN RED PC", "PC NETPLAY"),
     T("Juego en red del PC: anfitri\195\179n, puerto, calidad de la imagen, direcciones p\195\186blicas, estado y contrase\195\177a.",
       "PC netplay: host, port, picture quality, public addresses, state and password."))
+  boton(7, T("SONIDO PC", "PC SOUND"),
+    T("Sonido del PC: latencia, est\195\169reo o mono, sistema de audio y registro (estos dos, al reiniciar).",
+      "PC sound: latency, stereo or mono, audio system and log file (these two, on restart)."))
 end
 )lua";
 
@@ -7256,20 +8349,14 @@ end
     // solo ocupan el monton de Lua mientras la pagina esta abierta (en la carrera va casi lleno). Devuelve una funcion
     // que anade las filas con los ayudantes de crearFilas. Solo en el menu principal: la pausa no la ofrece.
     // La fila JUEGO EN RED (red_anfitrion, fase 5 T15) paso a la pagina JUEGO EN RED PC (Nativizacion T6). VALORES POR
-    // DEFECTO (Nativizacion T7), como en PANTALLA PC: los de las once filas ("ps2x:por_defecto") y rehace.
+    // DEFECTO (Nativizacion T7), como en PANTALLA PC: los de sus filas ("ps2x:por_defecto") y rehace. opciones-nativas
+    // T2 (S3): LATENCIA DEL SONIDO y SALIDA DE SONIDO pasaron a SONIDO PC (quedan nueve filas y VALORES POR DEFECTO).
     constexpr const char *kTrozoAjustesPc = "ajustes-pc";
     constexpr const char *kPaginaAjustesPc = R"lua(
 return function(fila, T, onoff, lista, G, rehacer)
   fila("saltar_intro", T("SALTAR V\195\141DEOS DE INICIO", "SKIP INTRO VIDEOS"), onoff,
     T("La presentaci\195\179n y la demostraci\195\179n de la pantalla de t\195\173tulo se cortan a los dos segundos.",
       "The intro and the title screen's demo stop after two seconds."))
-  fila("latencia_audio", T("LATENCIA DEL SONIDO", "AUDIO LATENCY"),
-    {{T("AUTOM\195\129TICA", "AUTOMATIC"), 0}, {T("BAJA", "LOW"), 1}, {T("ALTA", "HIGH"), 2}},
-    T("Autom\195\161tica: de 43 a 128 ms seg\195\186n el PC. Baja: 43 ms. Alta: 128 ms, para un PC lento.",
-      "Automatic: 43 to 128 ms as the PC needs. Low: 43 ms. High: 128 ms, for a slow PC."))
-  fila("audio_mono", T("SALIDA DE SONIDO", "SOUND OUTPUT"), {{T("EST\195\137REO", "STEREO"), 0}, {"MONO", 1}},
-    T("Mono: los dos canales juntos, para un solo altavoz o un solo o\195\173do.",
-      "Mono: both channels together, for a single speaker or one ear."))
   local vibracion = ClassSlider()
   vibracion.mTitle = T("VIBRACI\195\147N", "VIBRATION")
   vibracion.setGetFunction = function(v)
@@ -7330,7 +8417,9 @@ end
     // muestre su boton nuevo.
     // VALORES POR DEFECTO, como en AJUSTES PC. La fuente del juego no tiene los simbolos de los botones: van con texto.
     // controles-en-pausa: CAMARA es la sexta fila (S2) y la pagina tambien se abre desde OPTIONS de la pausa, como
-    // GRAFICOS PC (S4): alli no lleva VALORES POR DEFECTO (pausa).
+    // GRAFICOS PC (S4): alli no lleva VALORES POR DEFECTO (pausa). revision-usuario-24nov T6: INVERTIR STICK DERECHO,
+    // la octava fila (tambien en la pausa: con ACEPTA, nueve filas, las que caben en el dialogo). opciones-nativas T1:
+    // ZONA MUERTA DEL STICK, la novena (pausa: diez filas con ACEPTA; mas de nueve, pagina() las junta).
     // S6 (asignar pulsando): X en una fila (onSelect de kExtensionPantalla llama a ps2xCapturar) la pone a esperar:
     // muestra "PULSA UN BOTON..." (su primer valor, -1, solo durante la espera: mValueCount = 1, sin flechas) y el
     // runtime (controles::capturaEnInforme) asigna el boton que se pulse con la regla de S6, o lo deja como estaba con
@@ -7399,6 +8488,22 @@ return function(fila, T, onoff, lista, G, rehacer, pausa)
     T("El bot\195\179n que mira hacia atr\195\161s mientras se mantiene.", "The button that looks behind while held."))
   control("boton_camara", T("C\195\129MARA", "CAMERA"),
     T("El bot\195\179n que cambia la c\195\161mara.", "The button that changes the camera."))
+  -- camara-orbital S6: la camara con el stick derecho (tambien en la pausa). Como las de los botones, se guarda
+  -- con ACEPTA y TRIANGULO vuelve a la de antes de abrir la pagina; X en ella no hace nada.
+  fila("camara_orbital", T("C\195\129MARA CON STICK DERECHO", "RIGHT STICK CAMERA"), onoff,
+    T("Al conducir, el stick derecho gira la c\195\161mara alrededor del coche (en el cockpit, la cabeza). Al soltarlo vuelve sola.",
+      "When driving, the right stick turns the camera around the car (in the cockpit, the driver's head). Release it to return."))
+  -- revision-usuario-24nov T6 (S4); camara-orbital T5 (S8): solo las de persecucion. Se guarda con ACEPTA.
+  fila("invertir_stick_derecho", T("INVERTIR STICK DERECHO", "INVERT RIGHT STICK"), onoff,
+    T("Solo en persecuci\195\179n. NO: la vista gira hacia donde empujas (derecha: la c\195\161mara al lado izquierdo del coche). S\195\141: al rev\195\169s. La cabina no cambia.",
+      "Chase views only. OFF: the view turns where you push (right: the camera to the car's left). ON: swapped. Cockpit views never change."))
+  -- opciones-nativas T1 (S2, issue #4): la zona muerta del stick (settings.ini zona_muerta). Valores con nombre: el
+  -- numero es la posicion (0 AUTO = la de controls.ini, 1 = 0 % ... 7 = 30 %); se nota en vivo y se guarda con ACEPTA.
+  local zonas = {{"AUTO", 0}}
+  for k = 0, 6 do zonas[k + 2] = {(k * 5) .. " %", k + 1} end
+  fila("zona_muerta", T("ZONA MUERTA DEL STICK", "STICK DEAD ZONE"), zonas,
+    T("Cu\195\161nto hay que mover el stick antes de que el coche gire. Menos, m\195\161s respuesta; si el coche gira solo, s\195\186bela. AUTO: la de controls.ini.",
+      "How far the stick moves before the car steers. Less is more responsive; raise it if the car steers by itself. AUTO: controls.ini's."))
   -- ACEPTA (revision-usuario-24nov S5): una fila boton (como las de OPCIONES PC); X en ella guarda y vuelve
   -- (onSelect de kExtensionPantalla: no espera boton).
   local function aceptar()
@@ -7423,9 +8528,57 @@ return function(fila, T, onoff, lista, G, rehacer, pausa)
     end
   end
   defecto.hasChanged = function() return false end
-  table.insert(lista, {defecto, T("Izquierda o derecha: los botones del juego original (X, CUADRADO, R2, L2, R1 y TRI\195\129NGULO). ACEPTA los guarda.",
-    "Left or right: the original game's buttons (X, SQUARE, R2, L2, R1 and TRIANGLE). CONFIRM saves them.")})
+  table.insert(lista, {defecto, T("Izquierda o derecha: los botones del juego original (X, CUADRADO, R2, L2, R1 y TRI\195\129NGULO), el stick derecho activado, INVERTIR STICK DERECHO en NO y la zona muerta en AUTO. ACEPTA los guarda.",
+    "Left or right: the original game's buttons (X, SQUARE, R2, L2, R1 and TRIANGLE), the right stick camera on, INVERT RIGHT STICK off and the dead zone on AUTO. CONFIRM saves them.")})
   aceptar()
+end
+)lua";
+
+    // SONIDO PC (opciones-nativas T2, S3; pagina 7, ps2x::gameOptionsPageKeys(7)): LATENCIA DEL SONIDO y SALIDA DE
+    // SONIDO (salen de AJUSTES PC; en vivo), SISTEMA DE AUDIO (audio_backend) y REGISTRO (registro), que se leen al
+    // arrancar: "(AL REINICIAR)" en los valores que no son el que esta en uso ("ps2x:audio_backend_en_uso",
+    // "ps2x:registro_en_uso", como "ps2x:gs_en_uso" en PANTALLA PC). Solo en el menu principal, como AJUSTES PC (de
+    // donde venian la latencia y la salida); VALORES POR DEFECTO, recordar y descartar como alli.
+    constexpr const char *kTrozoSonidoPc = "sonido-pc";
+    constexpr const char *kPaginaSonidoPc = R"lua(
+return function(fila, T, onoff, lista, G, rehacer)
+  fila("latencia_audio", T("LATENCIA DEL SONIDO", "AUDIO LATENCY"),
+    {{T("AUTOM\195\129TICA", "AUTOMATIC"), 0}, {T("BAJA", "LOW"), 1}, {T("ALTA", "HIGH"), 2}},
+    T("Autom\195\161tica: de 43 a 128 ms seg\195\186n el PC. Baja: 43 ms. Alta: 128 ms, para un PC lento.",
+      "Automatic: 43 to 128 ms as the PC needs. Low: 43 ms. High: 128 ms, for a slow PC."))
+  fila("audio_mono", T("SALIDA DE SONIDO", "SOUND OUTPUT"), {{T("EST\195\137REO", "STEREO"), 0}, {"MONO", 1}},
+    T("Mono: los dos canales juntos, para un solo altavoz o un solo o\195\173do.",
+      "Mono: both channels together, for a single speaker or one ear."))
+  local reiniciar = T(" (AL REINICIAR)", " (ON RESTART)")
+  local function alReiniciar(valores, clave)
+    local enUso = G("ps2x:" .. clave .. "_en_uso")
+    for k = 1, table.getn(valores) do
+      if valores[k][2] ~= enUso then valores[k][1] = valores[k][1] .. reiniciar end
+    end
+    return valores
+  end
+  fila("audio_backend", T("SISTEMA DE AUDIO", "AUDIO SYSTEM"),
+    alReiniciar({{"AUTO", 0}, {"WASAPI", 1}, {"DIRECTSOUND", 2}, {"WINMM", 3}}, "audio_backend"),
+    T("AUTO prueba WASAPI, DIRECTSOUND y WINMM. En Linux (Proton o Wine), si no hay sonido, prueba DIRECTSOUND o WINMM. Se aplica al reiniciar el juego.",
+      "AUTO tries WASAPI, DIRECTSOUND and WINMM. On Linux (Proton or Wine), if there is no sound, try DIRECTSOUND or WINMM. It takes effect when the game restarts."))
+  fila("registro", T("REGISTRO (F1-06.LOG)", "LOG FILE (F1-06.LOG)"),
+    alReiniciar({{T("NO", "OFF"), 0}, {T("S\195\141", "ON"), 1}}, "registro"),
+    T("Lo que pasa en el juego, en F1-06.log (carpeta logs), para informar de un fallo. Se aplica al reiniciar el juego.",
+      "What happens in the game, in F1-06.log (logs folder), to report a problem. It takes effect when the game restarts."))
+  local aplicar = T("APLICAR", "APPLY")
+  local defecto = ClassConfigMenuToggleItem()
+  defecto.mTitle = T("VALORES POR DEFECTO", "DEFAULT VALUES")
+  defecto.mValueMappings = {{aplicar, 1}, {aplicar, 0}, {aplicar, 2}}
+  defecto.setGetFunction = function(v)
+    if v == nil then return 0 end
+    if v ~= 0 then
+      G("ps2x:por_defecto")
+      rehacer()
+    end
+  end
+  defecto.hasChanged = function() return false end
+  table.insert(lista, {defecto, T("Izquierda o derecha: las filas de esta p\195\161gina vuelven a sus valores por defecto. CONFIRM los guarda.",
+    "Left or right: the rows of this page go back to their default values. CONFIRM saves them.")})
 end
 )lua";
 
@@ -8208,7 +9361,8 @@ end
 
     const char *nombrePagina(int pagina)
     {
-        return pagina == 6   ? "CONTROLES PC"
+        return pagina == 7   ? "SONIDO PC"
+               : pagina == 6 ? "CONTROLES PC"
                : pagina == 4 ? "JUEGO EN RED PC"
                : pagina == 3 ? "PANTALLA PC"
                : pagina == 2 ? "AJUSTES PC"
@@ -8255,6 +9409,16 @@ end
         else if (clave == "multinucleo_en_uso") // rendimiento-multinucleo T8: el trabajador existe (se crea al arrancar)
         {
             resultado = ps2Vif1AsyncWorkerCreated() ? 1.0f : 0.0f;
+        }
+        else if (clave == "audio_backend_en_uso" || clave == "registro_en_uso")
+        {
+            // opciones-nativas T2 (S3): SONIDO PC; el valor con el que arranco el juego (se leen al arrancar), como el
+            // numero de su fila.
+            hay = ps2x::optionNumberInUse(clave.substr(0, clave.size() - std::strlen("_en_uso")),
+                                          ps2x::startupOptions().development,
+                                          [](const char *nombre) { return static_cast<const char *>(std::getenv(nombre)); },
+                                          resultado);
+            return true;
         }
         else if (clave == "recordar")
         {
@@ -8486,6 +9650,12 @@ end
             bytes.assign(texto.begin(), texto.end());
             detalle = "pagina CONTROLES PC";
         }
+        else if (nombre == std::string(kPrefijoOriginalLua) + kTrozoSonidoPc)
+        {
+            const std::string texto = kPaginaSonidoPc;
+            bytes.assign(texto.begin(), texto.end());
+            detalle = "pagina SONIDO PC";
+        }
         else if (nombre == std::string(kPrefijoOriginalLua) + kTrozoOpcionesPc)
         {
             const std::string texto = kPaginaOpcionesPc;
@@ -8684,7 +9854,7 @@ end
         }
 #endif
         std::cout << "[opciones-juego] "
-                  << (g_opcionesJuego ? "OPTIONS > OPCIONES PC (GRAFICOS PC, PANTALLA PC, AJUSTES PC, CONTROLES PC y JUEGO EN RED PC)" : "desactivadas")
+                  << (g_opcionesJuego ? "OPTIONS > OPCIONES PC (GRAFICOS PC, PANTALLA PC, AJUSTES PC, CONTROLES PC, JUEGO EN RED PC y SONIDO PC)" : "desactivadas")
                   << std::endl;
         if (g_opcionesJuego)
             instalarChivato(runtime, kOsGetenv, trazarOsGetenv, g_osGetenvOriginal);
@@ -8746,6 +9916,13 @@ end
         std::cout << "[f1-06:lua] t=" << segundosDesdeArranque() << " graph.outcome(" << arg << ")" << std::endl;
         if (!g_guion.empty() && arg.size() >= 2u && arg.front() == '"' && arg.back() == '"')
             dispararGuion(arg.substr(1u, arg.size() - 2u));
+        if (arg.size() >= 2u && arg.front() == '"' && arg.back() == '"')
+        {
+            const int modo = tcam::modoDelMenu(arg.substr(1u, arg.size() - 2u).c_str());
+            if (modo >= 0 && g_tcamMultijugador.exchange(modo == 1) != (modo == 1))
+                std::cout << "[f1-06:tcam] t=" << segundosDesdeArranque() << " modo del menu: "
+                          << (modo == 1 ? "pantalla partida (sin T-Cam)" : "un jugador") << std::endl;
+        }
         aplicarAyudas(rdram);
         g_lua_graphOutcomeOriginal(rdram, ctx, runtime);
     }
@@ -9456,6 +10633,9 @@ end
         std::cout << "[f1-06:ia] dificultad_ia = " << dificultadIaFina() << std::endl;
         std::cout << "[f1-06:fov] fov = " << porcentajeFov() << std::endl;
         instalarChivato(runtime, kVistasCarrera, vistasCarrera, g_vistasCarreraOriginal);
+        instalarChivato(runtime, kCamaraRigida, orbitaCamara<0>, g_orbitaOriginal[0]); // camara-orbital T2
+        instalarChivato(runtime, kCamaraMuelle, orbitaCamara<1>, g_orbitaOriginal[1]);
+        instalarChivato(runtime, kListasCamara, tcamListas, g_tcamListasOriginal); // camara-tv T2
         instalarChivato(runtime, kControlesJugador, controlesJugador, g_controlesJugadorOriginal);
         instalarChivato(runtime, kCamaraOtraVez, camaraOtraVez, g_camaraOtraVezOriginal);
         instalarChivato(runtime, kApagarDirector, apagarDirector, g_apagarDirectorOriginal);

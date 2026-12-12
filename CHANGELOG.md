@@ -4,6 +4,53 @@ All notable changes for players are listed here, newest first. Each GitHub relea
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [1.4.0] - 2026-12-13
+
+### Added
+
+- **Right stick camera**, on by default, in every driving mode (quick race, Grand Prix weekend, time trial,
+  championship...). In the two chase cameras the view turns where you push the stick (right takes the camera to the
+  car's left side, left to its right side, back looks behind with the car seen from the front); in the cockpit,
+  helmet, nose and T-Cam cameras the driver's head looks where you push, up to 90 degrees (45 in the T-Cam), and back
+  is the game's LOOK BEHIND. The turn follows how far you push the stick (a small dead zone, a smooth move) and the camera goes
+  back behind the car (or the head to the front) when you let go. LOOK BEHIND works as before (the camera does not
+  turn while you hold it); pause keeps the angle; replays and PHOTO MODE are not affected. Two rows in **PC
+  CONTROLS** (main menu and race pause): RIGHT STICK CAMERA switches it off and INVERT RIGHT STICK swaps left and
+  right in the chase cameras only (the cockpit views never change); RecompLauncher has them as "Right stick camera" and "Invert right stick" (`camara_orbital` and
+  `invertir_stick_derecho` in `config\settings.ini`; an existing file without the keys gets it on and not inverted).
+  While it is on, the game no longer sees the right stick when driving (it did not use it).
+
+- **T-Cam**, a TV-style camera like the 2006 broadcasts: above and behind the driver's helmet, looking forward over
+  it. It is one more camera in the TRIANGLE camera cycle, in every driving mode; the right stick turns it up to 45
+  degrees. Not in split screen.
+
+- **STICK DEAD ZONE** in **PC CONTROLS** (main menu and race pause; issue #4): how far the stick moves before the
+  car steers, AUTO (the `zona_muerta` of `config\controls.ini`, 0.15) or 0 % to 30 % in steps of 5, for both players
+  and at once. Also in RecompLauncher as "Stick dead zone" and as `zona_muerta` in `config\settings.ini` (an existing
+  file without the key keeps AUTO). The triggers keep their small fixed dead zone.
+
+- **PC SOUND**, a sixth page in **OPTIONS > PC OPTIONS** (main menu): AUDIO LATENCY and SOUND OUTPUT (stereo or
+  mono), which move here from PC SETTINGS and still apply at once, plus AUDIO SYSTEM (AUTO, WASAPI, DIRECTSOUND or
+  WINMM; `audio_backend`) and LOG FILE (`registro`), until now only in `config\settings.ini`. These two are read when
+  the game starts: the values other than the one in use say "(ON RESTART)". DEFAULT VALUES and CONFIRM as on the
+  other pages.
+
+- **RESOLUTION: PS2 / 2X / 4X** in **OPTIONS > PC OPTIONS > PC GRAPHICS** (replaces DOUBLE RESOLUTION; also in
+  RecompLauncher as "Resolution" and as `alta_resolucion` = 0 / 1 / 2 in `config\settings.ini`). 4X draws the picture
+  at four times the PS2 width and height (2048x2048 instead of 1024x1024 for 2X), with sharper edges on cars, fences
+  and kerbs; the PS2 textures stay as they are. 4X needs SUPERSAMPLING X16: choosing it raises supersampling to X16,
+  and lowering supersampling lowers the resolution (X4 and X8 allow up to 2X, X1 and X2 only PS2). On the
+  developer's PC a race keeps 50 fps at 4X, the same as 2X and PS2; it copies a bigger picture every frame, so on a
+  modest PC use 2X. An existing `settings.ini` keeps its setting (DOUBLE RESOLUTION on = 2X), and X16 with 2X looks
+  exactly as before.
+
+### Fixed
+
+- **The race engineer no longer repeats the end of a sentence over and over.** When the game ran slowly (for
+  example in a handheld's battery saver mode), two sound interrupts of the console could overlap and leave the race
+  engineer's voice looping until the game was closed. Interrupts are now held while the game has them disabled, as
+  on the console (same fix as in F1 05).
+
 ## [1.3.0] - 2026-12-02
 
 ### Added

@@ -9,7 +9,8 @@ English only, no em or en dashes. Discord is updated by the release workflow.
 - With Windows' *Balanced* power plan and background programs, the 22-car race start can drop to about 42-45 fps for
   a few seconds: use *High performance*.
 - CAR DETAIL HIGH costs about 16 % CPU at the start; MAXIMUM runs at about 25 fps there. AS ON PS2 is the default.
-- The stick and trigger dead zones cannot be changed yet (issue #4).
+- The stick dead zone cannot be changed yet (issue #4). (fixed-in: 1.4.0)
+- RESOLUTION 4X copies a bigger picture every frame: on a modest graphics card use 2X.
 - MULTI-CORE PROCESSING can only be changed from the main menu, not from the race pause menu.
 - Capture/streaming tools such as Sunshine can cause stutter in menus.
 - Netplay is experimental: 2 players, signed but not encrypted.

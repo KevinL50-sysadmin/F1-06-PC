@@ -1,0 +1,204 @@
+diff --git a/ps2xRuntime/src/lib/ps2_options.cpp b/ps2xRuntime/src/lib/ps2_options.cpp
+index 30e04c8..cf2fde8 100644
+--- a/ps2xRuntime/src/lib/ps2_options.cpp
++++ b/ps2xRuntime/src/lib/ps2_options.cpp
+@@ -401,6 +401,13 @@ namespace ps2x
+              "Camara con el stick derecho: 1 = al conducir, el stick derecho gira la camara alrededor del coche (hasta\n"
+              "verlo de frente) y, en la del cockpit, la cabeza a los lados (hasta 90 grados); al soltarlo vuelve sola;\n"
+              "0 = como en el juego original."},
++            // revision-usuario-24nov T6 (S4): the right stick camera literal (0: left takes the camera to the car's
++            // left, back looks behind; in the cockpit the head looks where the stick goes) or left and right swapped
++            // (1). The last row of PC CONTROLS; read again every second like camara_orbital.
++            {"invertir_stick_derecho", "PS2X_INVERTIR_STICK_DERECHO", "0", {{"0", "0"}, {"1", "1"}}, 0, 0,
++             "Invertir el stick derecho de la camara: 0 = literal (a la izquierda, la camara va a la izquierda del\n"
++             "coche; atras, mira hacia atras; en el cockpit la cabeza mira hacia donde se empuja); 1 = izquierda y\n"
++             "derecha al reves."},
+         };
+         return specs;
+     }
+@@ -804,7 +811,7 @@ namespace ps2x
+             {"red_puerto", "red_calidad", "red_publicas"},
+             {}, // 5: the PC OPTIONS list
+             {"boton_acelerar", "boton_frenar", "boton_subir_marcha", "boton_bajar_marcha", "boton_mirar_atras",
+-             "boton_camara", "camara_orbital"},
++             "boton_camara", "camara_orbital", "invertir_stick_derecho"},
+         };
+         return page > 0 && static_cast<size_t>(page) < pages.size() ? pages[static_cast<size_t>(page)] : pages[0];
+     }
+diff --git a/ps2xRuntime/src/lib/ps2_options_menu.cpp b/ps2xRuntime/src/lib/ps2_options_menu.cpp
+index f9c2534..eb6b6ae 100644
+--- a/ps2xRuntime/src/lib/ps2_options_menu.cpp
++++ b/ps2xRuntime/src/lib/ps2_options_menu.cpp
+@@ -200,7 +200,11 @@ namespace
+               // camara-orbital S6.
+               {"camara_orbital", "Cámara con el stick derecho", {{"1", "Sí"}, {"0", "No"}},
+                "Al conducir, el stick derecho gira la cámara alrededor del coche (hasta verlo de frente) y, en la del "
+-               "cockpit, la cabeza a los lados. Al soltarlo vuelve sola."}}},
++               "cockpit, la cabeza a los lados. Al soltarlo vuelve sola."},
++              // revision-usuario-24nov T6 (S4).
++              {"invertir_stick_derecho", "Invertir stick derecho", {{"0", "No"}, {"1", "Sí"}},
++               "No: literal (a la izquierda, la cámara va a la izquierda del coche; atrás, mira hacia atrás; en el "
++               "cockpit, la cabeza mira hacia donde se empuja). Sí: izquierda y derecha al revés."}}},
+         };
+         return list;
+     }
+diff --git a/ps2xRuntime/src/lib/ps2_port_context.h b/ps2xRuntime/src/lib/ps2_port_context.h
+index b30d9e3..7a1cadb 100644
+--- a/ps2xRuntime/src/lib/ps2_port_context.h
++++ b/ps2xRuntime/src/lib/ps2_port_context.h
+@@ -6,7 +6,8 @@
+ // the game is (classifyGame, from what it reads of *0x3FE3EC and the player's HUD on each pad read; src/f1_overrides.cpp)
+ // and each trigger asks portFeatureAllowed(feature, context) before acting: the photo mode's key and R3, the pause
+ // menu's PHOTO MODE, the free camera's buttons, L3's help bar, the replay's rewind, the HUD's key, the photos' key, F10
+-// and F11, PC CONTROLS' assign-by-press and the button remap (CAMERA too). The table below is the rule of
++// and F11, PC CONTROLS' assign-by-press, the button remap (CAMERA too), the right stick camera and the T-Cam's tuning
++// tool. The table below is the rule of
+ // odd/tasks/revision-usuario-24nov.md (T1) and ROADMAP.md: a new feature adds its row here and its test covers the
+ // contexts where it must not act (scripts/probar-contextos.sh extracts the block between the markers and checks
+ // every cell).
+@@ -40,8 +41,10 @@ namespace ps2x
+         WindowKeys,          // F11 full screen, F10 the next aspect
+         PcControlsCapture,   // PC CONTROLS: X on a row waits for the button to assign
+         ControlsRemap,       // the buttons of PC CONTROLS (CAMERA too) reach the game's actions
++        OrbitCamera,         // the right stick turns the race camera (camara_orbital; revision T6: literal, invertible)
++        TcamTuning,          // F1_TCAM_AJUSTE=1 (tests only): the keypad and tcam.ini move the T-Cam
+     };
+-    constexpr int kPortFeatureCount = 10;
++    constexpr int kPortFeatureCount = 12;
+ 
+     namespace port_context_detail
+     {
+@@ -84,6 +87,11 @@ namespace ps2x
+                               port_context_detail::bit(PortContext::ReplayPaused)),
+         // ControlsRemap: driving only (src/f1_overrides.cpp's controles::activa narrows it to the car on track).
+         port_context_detail::bit(PortContext::Driving),
++        // OrbitCamera: driving only, like the remap (also narrowed by controles::activa); in the pause the angle stays
++        // as it was, and in the replay, the photo mode and the menus the stick does nothing to the camera.
++        port_context_detail::bit(PortContext::Driving),
++        // TcamTuning: driving only (and only with the environment variable F1_TCAM_AJUSTE=1).
++        port_context_detail::bit(PortContext::Driving),
+     };
+ 
+     inline bool portFeatureAllowed(PortFeature feature, PortContext context)
+diff --git a/ps2xTest/src/ps2_options_menu_tests.cpp b/ps2xTest/src/ps2_options_menu_tests.cpp
+index 20f2f1f..bed67ac 100644
+--- a/ps2xTest/src/ps2_options_menu_tests.cpp
++++ b/ps2xTest/src/ps2_options_menu_tests.cpp
+@@ -295,11 +295,12 @@ void register_ps2_options_menu_tests()
+             t.IsTrue(ps2x::gameOptionsPageKeys(3) == Keys{"aspecto", "tamano_ventana", "gs"}, "PC DISPLAY");
+             t.IsTrue(ps2x::gameOptionsPageKeys(4) == Keys{"red_puerto", "red_calidad", "red_publicas"}, "PC NETPLAY");
+             // Controles personalizados T1: PC CONTROLS, page 6 (5 is the PC OPTIONS list, without DEFAULT VALUES);
+-            // controles-en-pausa S2: the camera is its sixth row; camara-orbital S6: the right stick camera, the seventh.
++            // controles-en-pausa S2: the camera is its sixth row; camara-orbital S6: the right stick camera, the seventh;
++            // revision-usuario-24nov T6 (S4): invert the right stick, the eighth.
+             t.IsTrue(ps2x::gameOptionsPageKeys(6) == Keys{"boton_acelerar", "boton_frenar", "boton_subir_marcha",
+                                                            "boton_bajar_marcha", "boton_mirar_atras", "boton_camara",
+-                                                           "camara_orbital"},
+-                     "PC CONTROLS: its seven rows");
++                                                           "camara_orbital", "invertir_stick_derecho"},
++                     "PC CONTROLS: its eight rows");
+             t.IsTrue(ps2x::gameOptionsPageKeys(0).empty() && ps2x::gameOptionsPageKeys(5).empty() &&
+                          ps2x::gameOptionsPageKeys(7).empty() && ps2x::gameOptionsPageKeys(-1).empty(),
+                      "the game's own page, the PC OPTIONS list and unknown pages: none");
+@@ -823,7 +824,7 @@ void register_ps2_options_menu_tests()
+             t.Equals(bad.values.at("camara_orbital"), std::string("1"), "and takes the default");
+ 
+             const std::vector<std::string> &keys = ps2x::gameOptionsPageKeys(6);
+-            t.IsTrue(!keys.empty() && keys.back() == "camara_orbital", "the last row of PC CONTROLS");
++            t.IsTrue(keys.size() > 6u && keys[6] == "camara_orbital", "the row of PC CONTROLS after the six buttons");
+ 
+             // The buttons of a file stay as they are with the row off, and the row does not move them.
+             ps2x::OptionsMenuModel model = ps2x::makeOptionsMenuModel(
+@@ -868,6 +869,77 @@ void register_ps2_options_menu_tests()
+             }
+         });
+ 
++        // revision-usuario-24nov T6 (S4): the right stick camera is literal (invertir_stick_derecho = 0, the default; a
++        // settings.ini without the key gets it too) or left and right swapped (1). The last row of PC CONTROLS, after
++        // the right stick camera; not a button, so the swap and the repair of the driving buttons leave it alone.
++        tc.Run("the invertir_stick_derecho option has its default, variable, checks, number and PC CONTROLS row",
++               [](TestCase &t)
++        {
++            t.Equals(ps2x::parseOptions("").values.at("invertir_stick_derecho"), std::string("0"), "literal by default");
++            t.Equals(fileValue("", "invertir_stick_derecho", true), std::string("0"), "also in development");
++            const ps2x::OptionsFile older = ps2x::parseOptions("camara_orbital = 1\nboton_camara = triangulo\n");
++            t.IsTrue(older.warnings.empty(), "a file of an older version gives no warning");
++            t.Equals(older.values.at("invertir_stick_derecho"), std::string("0"), "and its players get it literal");
++            t.IsTrue(contains(ps2x::defaultOptionsText(false), "invertir_stick_derecho = 0\n"), "the template has it");
++
++            const auto variableOf = [](const ps2x::OptionsFile &file)
++            {
++                std::string variable = "<none>";
++                for (const ps2x::EnvironmentSetting &setting : ps2x::optionsEnvironment(file, environmentOf({})))
++                    if (setting.variable == "PS2X_INVERTIR_STICK_DERECHO")
++                        variable = setting.value;
++                return variable;
++            };
++            const ps2x::OptionsFile on = ps2x::parseOptions("invertir_stick_derecho = 1\n");
++            t.IsTrue(on.warnings.empty(), "a valid value gives no warning");
++            t.Equals(variableOf(on), std::string("1"), "invertir_stick_derecho = 1 -> PS2X_INVERTIR_STICK_DERECHO=1");
++            t.Equals(variableOf(ps2x::parseOptions("")), std::string("0"), "no key -> PS2X_INVERTIR_STICK_DERECHO=0");
++            const ps2x::OptionsFile bad = ps2x::parseOptions("invertir_stick_derecho = si\n");
++            t.Equals(bad.warnings.size(), size_t{1u}, "a bad value warns");
++            t.Equals(bad.values.at("invertir_stick_derecho"), std::string("0"), "and takes the default");
++
++            const std::vector<std::string> &keys = ps2x::gameOptionsPageKeys(6);
++            t.IsTrue(!keys.empty() && keys.back() == "invertir_stick_derecho", "the last row of PC CONTROLS");
++
++            ps2x::OptionsMenuModel model = ps2x::makeOptionsMenuModel(
++                "boton_acelerar = r2\nboton_frenar = l2\nboton_subir_marcha = cruz\nboton_bajar_marcha = cuadrado\n"
++                "camara_orbital = 0\ninvertir_stick_derecho = 1\n", false, {},
++                environmentOf({}));
++            t.Equals(model.current.at("invertir_stick_derecho"), std::string("1"), "inverted read from the file");
++            t.Equals(model.current.at("camara_orbital"), std::string("0"), "next to the right stick camera, as it was");
++            float value = -99.0f;
++            t.IsTrue(ps2x::menuOptionNumber(model, "invertir_stick_derecho", value), "a number for the game's row");
++            t.Equals(value, 1.0f, "inverted");
++            t.IsTrue(ps2x::setMenuOptionNumber(model, "invertir_stick_derecho", 0.0f), "literal");
++            t.IsFalse(ps2x::setMenuOptionNumber(model, "invertir_stick_derecho", 2.0f), "no third value");
++            t.Equals(model.current.at("invertir_stick_derecho"), std::string("0"), "stays literal");
++            t.Equals(model.current.at("boton_acelerar"), std::string("r2"), "no button moved");
++            t.IsTrue(ps2x::setMenuOptionNumber(model, "invertir_stick_derecho", 1.0f), "inverted again");
++            const std::string saved = ps2x::rewriteOptionsText("vsync = 0\n", ps2x::menuValuesToSave(model), false);
++            t.IsTrue(contains(saved, "\ninvertir_stick_derecho = 1\n"), "the page writes it as its own key line");
++            t.Equals(fileValue(saved, "camara_orbital"), std::string("0"), "with the right stick camera as it was");
++
++            // PRESERVE: a swap of buttons on the same page still swaps and leaves both stick rows as they are.
++            t.IsTrue(ps2x::setMenuOption(model, "boton_frenar", "r2"), "brake takes R2");
++            t.Equals(model.current.at("boton_acelerar"), std::string("l2"), "accelerate takes brake's L2");
++            t.Equals(model.current.at("invertir_stick_derecho"), std::string("1"), "the row is not touched by the swap");
++            // PC CONTROLS > DEFAULT VALUES: literal again.
++            ps2x::resetMenuOptionsToDefaults(model, keys);
++            t.Equals(model.current.at("invertir_stick_derecho"), std::string("0"), "DEFAULT VALUES makes it literal");
++            t.Equals(model.current.at("camara_orbital"), std::string("1"), "and the right stick camera on");
++
++            for (const char *v : {"0", "1"})
++            {
++                const Environment environment = {{"PS2X_INVERTIR_STICK_DERECHO", v}};
++                const ps2x::OptionsMenuModel forced = ps2x::makeOptionsMenuModel(
++                    v[0] == '1' ? "invertir_stick_derecho = 0\n" : "invertir_stick_derecho = 1\n", false,
++                    ps2x::optionsForcedByEnvironment(environmentOf(environment)), environmentOf(environment));
++                t.Equals(forced.current.at("invertir_stick_derecho"), std::string(v),
++                         std::string("PS2X_INVERTIR_STICK_DERECHO=") + v + " wins over the file");
++                t.IsTrue(forced.forced.count("invertir_stick_derecho") != 0u, "and the row cannot change it");
++            }
++        });
++
+         // Controles personalizados T1 (S1): the button of each driving action, one of cross, square, circle, L1, R1, L2,
+         // R2 and (controles-en-carrera T3) triangle; the original game's by default.
+         tc.Run("the driving button options have their defaults, variables, checks and numbers", [](TestCase &t)
+diff --git a/ps2xTest/src/ps2_user_paths_tests.cpp b/ps2xTest/src/ps2_user_paths_tests.cpp
+index 891fad8..8f97cf6 100644
+--- a/ps2xTest/src/ps2_user_paths_tests.cpp
++++ b/ps2xTest/src/ps2_user_paths_tests.cpp
+@@ -748,8 +748,8 @@ void register_ps2_user_paths_tests()
+                          std::string("key line of ") + spec.key);
+                 t.IsTrue(spec.comment != nullptr && spec.comment[0] != '\0', std::string("comment of ") + spec.key);
+             }
+-            t.Equals(ps2x::optionSpecs().size(), size_t{38},
+-                     "thirty-eight options (fase 5: fifteen more; lejania: two; vigilante: one; controles: six; audio: one; multinucleo: one; camara_orbital: one)");
++            t.Equals(ps2x::optionSpecs().size(), size_t{39},
++                     "thirty-nine options (fase 5: fifteen more; lejania: two; vigilante: one; controles: six; audio: one; multinucleo: one; camara_orbital: one; invertir_stick_derecho: one)");
+ 
+             const std::string development = ps2x::defaultOptionsText(true);
+             const ps2x::OptionsFile parsedDevelopment = ps2x::parseOptions(development, "opciones.ini", true);

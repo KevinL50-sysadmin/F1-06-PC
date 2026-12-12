@@ -1,0 +1,70 @@
+diff --git a/ps2xRuntime/src/lib/ps2_options.cpp b/ps2xRuntime/src/lib/ps2_options.cpp
+index 2b232c4..0570154 100644
+--- a/ps2xRuntime/src/lib/ps2_options.cpp
++++ b/ps2xRuntime/src/lib/ps2_options.cpp
+@@ -404,13 +404,14 @@ namespace ps2x
+              "Camara con el stick derecho: 1 = al conducir, el stick derecho gira la camara alrededor del coche (hasta\n"
+              "verlo de frente) y, en la del cockpit, la cabeza a los lados (hasta 90 grados); al soltarlo vuelve sola;\n"
+              "0 = como en el juego original."},
+-            // revision-usuario-24nov T6 (S4): the right stick camera literal (0: left takes the camera to the car's
+-            // left, back looks behind; in the cockpit the head looks where the stick goes) or left and right swapped
+-            // (1). The last row of PC CONTROLS; read again every second like camara_orbital.
++            // revision-usuario-24nov T6 (S4), camara-orbital T5 (S8): only the chase cameras. 0 (default): as at first
++            // (right turns the view right, the camera goes to the car's left); 1: left and right swapped (literal).
++            // Back looks behind either way; the cockpit views (head) never change. The last row of PC CONTROLS; read
++            // again every second like camara_orbital.
+             {"invertir_stick_derecho", "PS2X_INVERTIR_STICK_DERECHO", "0", {{"0", "0"}, {"1", "1"}}, 0, 0,
+-             "Invertir el stick derecho de la camara: 0 = literal (a la izquierda, la camara va a la izquierda del\n"
+-             "coche; atras, mira hacia atras; en el cockpit la cabeza mira hacia donde se empuja); 1 = izquierda y\n"
+-             "derecha al reves."},
++             "Invertir el stick derecho en las camaras de persecucion: 0 = como al principio (a la derecha, la vista\n"
++             "gira a la derecha y la camara pasa al lado izquierdo del coche); 1 = izquierda y derecha al reves. Atras\n"
++             "mira hacia atras con los dos; en el cockpit y las demas de cabina la cabeza mira siempre hacia el stick."},
+             // opciones-nativas T1 (S2, issue #4): the stick dead zone, the last row of PC CONTROLS; applied live
+             // (ps2x::setStickDeadZone). Named choices: the game's row number is the position (0 auto ... 7 = 30).
+             {"zona_muerta", "PS2X_ZONA_MUERTA", "auto",
+diff --git a/ps2xRuntime/src/lib/ps2_options_menu.cpp b/ps2xRuntime/src/lib/ps2_options_menu.cpp
+index 118e7e9..3b2a993 100644
+--- a/ps2xRuntime/src/lib/ps2_options_menu.cpp
++++ b/ps2xRuntime/src/lib/ps2_options_menu.cpp
+@@ -202,10 +202,11 @@ namespace
+               {"camara_orbital", "Cámara con el stick derecho", {{"1", "Sí"}, {"0", "No"}},
+                "Al conducir, el stick derecho gira la cámara alrededor del coche (hasta verlo de frente) y, en la del "
+                "cockpit, la cabeza a los lados. Al soltarlo vuelve sola."},
+-              // revision-usuario-24nov T6 (S4).
++              // revision-usuario-24nov T6 (S4); camara-orbital T5 (S8): only the chase cameras.
+               {"invertir_stick_derecho", "Invertir stick derecho", {{"0", "No"}, {"1", "Sí"}},
+-               "No: literal (a la izquierda, la cámara va a la izquierda del coche; atrás, mira hacia atrás; en el "
+-               "cockpit, la cabeza mira hacia donde se empuja). Sí: izquierda y derecha al revés."},
++               "Solo en las de persecución. No: como al principio (a la derecha, la vista gira a la derecha y la "
++               "cámara pasa al lado izquierdo del coche). Sí: izquierda y derecha al revés. Atrás mira hacia atrás; "
++               "en el cockpit y las demás de cabina la cabeza mira siempre hacia el stick."},
+               // opciones-nativas T1 (S2).
+               {"zona_muerta", "Zona muerta del stick",
+                {{"auto", "Auto (la de controls.ini)"}, {"0", "0 %"}, {"5", "5 %"}, {"10", "10 %"}, {"15", "15 %"},
+diff --git a/ps2xTest/src/ps2_options_menu_tests.cpp b/ps2xTest/src/ps2_options_menu_tests.cpp
+index eeca891..ba4d567 100644
+--- a/ps2xTest/src/ps2_options_menu_tests.cpp
++++ b/ps2xTest/src/ps2_options_menu_tests.cpp
+@@ -910,17 +910,17 @@ void register_ps2_options_menu_tests()
+             }
+         });
+ 
+-        // revision-usuario-24nov T6 (S4): the right stick camera is literal (invertir_stick_derecho = 0, the default; a
+-        // settings.ini without the key gets it too) or left and right swapped (1). The last row of PC CONTROLS, after
++        // revision-usuario-24nov T6 (S4), camara-orbital T5 (S8): invertir_stick_derecho = 0 (the default; a settings.ini
++        // without the key gets it too) keeps the chase cameras as at first, 1 swaps left and right (only chase cameras). The last row of PC CONTROLS, after
+         // the right stick camera; not a button, so the swap and the repair of the driving buttons leave it alone.
+         tc.Run("the invertir_stick_derecho option has its default, variable, checks, number and PC CONTROLS row",
+                [](TestCase &t)
+         {
+-            t.Equals(ps2x::parseOptions("").values.at("invertir_stick_derecho"), std::string("0"), "literal by default");
++            t.Equals(ps2x::parseOptions("").values.at("invertir_stick_derecho"), std::string("0"), "0 by default");
+             t.Equals(fileValue("", "invertir_stick_derecho", true), std::string("0"), "also in development");
+             const ps2x::OptionsFile older = ps2x::parseOptions("camara_orbital = 1\nboton_camara = triangulo\n");
+             t.IsTrue(older.warnings.empty(), "a file of an older version gives no warning");
+-            t.Equals(older.values.at("invertir_stick_derecho"), std::string("0"), "and its players get it literal");
++            t.Equals(older.values.at("invertir_stick_derecho"), std::string("0"), "and its players get 0");
+             t.IsTrue(contains(ps2x::defaultOptionsText(false), "invertir_stick_derecho = 0\n"), "the template has it");
+ 
+             const auto variableOf = [](const ps2x::OptionsFile &file)

@@ -224,7 +224,9 @@ pgs_puente.dll (el GS por tarjeta grafica) incluye:
 - volk (MIT, volk-LICENSE.txt) y Vulkan-Headers (Apache 2.0 o MIT, Vulkan-Headers-LICENSE.txt).
 
 Codigo fuente (carpeta fuente\): paraLLEl-GS y Granite en esos commits, y el puente pgs_puente (gpu\pgs_puente del
-proyecto, con su CMakeLists.txt y compilar.cmd). Para sustituir pgs_puente.dll por una version propia, compila el
+proyecto, con su CMakeLists.txt y compilar.cmd). La pgs_puente.dll incluida se compila con paraLLEl-GS en ese commit
+mas los parches gpu\pgs_puente\parches-pgs\*.patch (van dentro de pgs_puente.zip, carpeta parches-pgs; se aplican
+en orden con git apply, ver su README.md). Para sustituir pgs_puente.dll por una version propia, compila el
 puente contra tu copia de paraLLEl-GS y pon la DLL nueva junto a ${Nombre}: el juego solo usa su API C (pgs_puente.h).
 
 Submodulos de paraLLEl-GS en el momento de compilar (git submodule status --recursive):
@@ -378,11 +380,13 @@ del juego en red no renombra nada. El instalador renombra datos\ a data\ en la c
   facil, 0, media, 50, y dificil, 100) y, para el juego en red, el puerto (red_puerto), la calidad de la imagen
   (red_calidad: baja, media o alta) y si acepta direcciones publicas (red_publicas), y el boton de cada accion de
   conduccion (boton_acelerar, boton_frenar, boton_subir_marcha, boton_bajar_marcha, boton_mirar_atras y
-  boton_camara: cruz, cuadrado, circulo, l1, r1, l2, r2 o triangulo).
+  boton_camara: cruz, cuadrado, circulo, l1, r1, l2, r2 o triangulo) y la camara con el stick derecho
+  (camara_orbital = 1, de serie; 0 la quita; invertir_stick_derecho = 0, de serie; 1 cambia izquierda y
+  derecha en las de persecucion) y la zona muerta del stick (zona_muerta = auto, de serie: la de controls.ini; 0 a 30, en %, de 5 en 5).
   La contrasena del juego en red
   nunca se guarda. Cada opcion viene explicada dentro; borralo para volver a los valores por defecto. Lo mas comodo es
   cambiarlas desde el propio menu del juego (OPCIONES > OPCIONES PC: $graficosPc, PANTALLA PC, AJUSTES PC,
-  CONTROLES PC y JUEGO EN RED PC, ver abajo), que guarda este archivo.
+  CONTROLES PC, JUEGO EN RED PC y SONIDO PC, ver abajo), que guarda este archivo.
 - config\controls.ini: los controles (mando, teclado y volante). Tambien viene explicado dentro. Para jugar dos
   a pantalla partida (SPLIT SCREEN), anade al final una seccion [jugador2] con el mando del segundo jugador
   (mando = 1, el segundo mando) o sus teclas (cruz = tecla:M, ...); sin ella el juego pide el segundo mando. Si tu
@@ -408,7 +412,7 @@ del juego en red no renombra nada. El instalador renombra datos\ a data\ en la c
   https://github.com/KevinL50-sysadmin/F1-06-PC/issues (hace falta una cuenta de GitHub), cuenta que pasaba y
   adjunta F1-06.log. El registro puede llevar tu nombre de usuario de Windows en las rutas.
   Sonido: el juego prueba WASAPI, luego DirectSound y luego WinMM, y se queda con el primero que suena. Con
-  audio_backend en config\settings.ini (auto, wasapi, directsound o winmm; variable PS2X_AUDIO_BACKEND) el
+  SISTEMA DE AUDIO en SONIDO PC (al reiniciar) o audio_backend en config\settings.ini (auto, wasapi, directsound o winmm; variable PS2X_AUDIO_BACKEND) el
   elegido va primero y los otros quedan de respaldo. Las lineas [audio] del registro dicen cual se abrio. Sin
   sonido en Linux (Proton o Wine): prueba audio_backend = directsound o winmm y, si sigue igual, envia F1-06.log.
   Sin sonido o con datos danados (sobre todo si copiaste el disco con Proton o Wine antes de esta version, issue
@@ -433,11 +437,11 @@ del juego en red no renombra nada. El instalador renombra datos\ a data\ en la c
 Opciones del PC dentro del juego
 --------------------------------
 En OPCIONES del menu principal, debajo de OPCIONES DE PANTALLA, esta la entrada OPCIONES PC (PC OPTIONS si el
-juego no esta en espanol). Lleva a cinco paginas: $graficosPc (PC GRAPHICS), PANTALLA PC (PC DISPLAY), AJUSTES PC
-(PC SETTINGS), CONTROLES PC (PC CONTROLS) y JUEGO EN RED PC (PC NETPLAY); cruz entra en la pagina elegida y, al salir de ella (ACEPTAR o
+juego no esta en espanol). Lleva a seis paginas: $graficosPc (PC GRAPHICS), PANTALLA PC (PC DISPLAY), AJUSTES PC
+(PC SETTINGS), CONTROLES PC (PC CONTROLS), JUEGO EN RED PC (PC NETPLAY) y SONIDO PC (PC SOUND); cruz entra en la pagina elegida y, al salir de ella (ACEPTAR o
 atras), se vuelve a esta lista. Cada pagina tiene al final una fila VALORES POR DEFECTO (izquierda o derecha) que
 devuelve las de esa pagina a los valores de serie.
-- ${graficosPc}: filtro de la imagen, supersampling, doble resolucion, sincronizacion vertical, contador de FPS,
+- ${graficosPc}: filtro de la imagen, supersampling, resolucion (PS2, 2X o 4X), sincronizacion vertical, contador de FPS,
   modo de pantalla, volumen general, DETALLE DE LOS COCHES (CAR DETAIL) y DISTANCIA DEL ESCENARIO (SCENERY
   DISTANCE). DETALLE DE LOS COCHES: COMO EN PS2 (de serie: cada coche cambia a un modelo mas sencillo a 20, 40 y
   60 m, como en la consola), REDUCIDO (a menos de la mitad de esas distancias, como las versiones anteriores del
@@ -455,8 +459,7 @@ devuelve las de esa pagina a los valores de serie.
 - PANTALLA PC: forma de la imagen (automatica, 4:3, 16:9 o pixeles cuadrados), tamano de la ventana (los
   habituales que caben en tu escritorio; cuenta en modo ventana) y dibujo de los graficos (GPU o CPU: se aplica al
   reiniciar el juego, y el valor que aun no esta en uso lo dice con AL REINICIAR).
-- AJUSTES PC: saltar los videos de inicio, latencia del sonido (automatica, baja o alta), salida de sonido (estereo
-  o mono), vibracion, filtro para daltonismo, tecla de foto, HUD de la carrera (completo, minimo u oculto), tecla del
+- AJUSTES PC: saltar los videos de inicio, vibracion, filtro para daltonismo, tecla de foto, HUD de la carrera (completo, minimo u oculto), tecla del
   HUD, cargas rapidas (activadas de serie: la carga de una carrera dura unos 2 s menos, la vuelta al menu unos 3,5 s
   menos y el arranque hasta la presentacion unos 15 s menos; los fundidos y los consejos se ven igual), campo de
   vision (NORMAL o de +5 % a +30 %: las camaras de la carrera, como la cabina, el morro o la persecucion, ven mas a
@@ -474,6 +477,17 @@ devuelve las de esa pagina a los valores de serie.
   son progresivos. La marcha atras sigue siendo mantener el freno con el coche parado. Es aparte de controls.ini
   (que dice que boton o tecla del PC es cada boton de la PS2). En RecompLauncher esta como "Driving controls", con
   cuatro esquemas completos.
+  La fila CAMARA CON STICK DERECHO (SI de serie; camara_orbital en settings.ini, "Right stick camera" en
+  RecompLauncher): al conducir, en todos los modos, el stick derecho gira la camara: en las dos de persecucion la
+  vista gira hacia donde empujas (a la derecha, la camara pasa al lado izquierdo del coche; a la izquierda, al
+  derecho) y atras mira hacia atras (el coche de frente); en la del cockpit, la del casco, la del morro y la T-Cam,
+  la cabeza del piloto mira hacia donde empujas (hasta 90 grados, 45 en la T-Cam) y atras es MIRAR ATRAS. El giro sigue a lo que inclinas el stick
+  y, al soltarlo, la camara vuelve sola detras del coche (la cabeza, al frente). Mirar atras, las repeticiones y el
+  modo foto van como siempre; en la pausa la camara se queda como estaba. NO la quita. INVERTIR STICK DERECHO (NO de
+  serie; invertir_stick_derecho en settings.ini, "Invert right stick" en RecompLauncher): SI cambia izquierda y
+  derecha solo en las de persecucion; las de cabina no cambian. ZONA MUERTA DEL STICK (AUTO de serie; zona_muerta en settings.ini, "Stick dead zone" en RecompLauncher):
+  cuanto hay que mover el stick antes de que el coche gire; AUTO usa la de controls.ini (0.15) y 0 % a 30 % la
+  cambia para los dos jugadores al momento. Menos, mas respuesta; si el coche gira solo con el stick suelto, subela.
 - JUEGO EN RED PC: $anfitrionFila (APAGADO o ENCENDIDO), puerto, calidad de la imagen (baja, media o alta) y
   $publicasFila (NO o SI); ESTADO (apagado, esperando al invitado, invitado conectado o no se pudo empezar; su
   ayuda, abajo, da el motivo del fallo o la direccion del invitado conectado) y DIRECCION (la de este PC y el
@@ -481,6 +495,10 @@ devuelve las de esa pagina a los valores de serie.
   escribe con el teclado del juego (de 8 a 32 caracteres) e izquierda o derecha la deja AL AZAR (una nueva al
   encender). Con el anfitrion encendido, el puerto, la calidad y las direcciones publicas no cambian (se aplican al
   encenderlo): apagalo antes. Su VALORES POR DEFECTO devuelve esas tres. Ver "Juego en red" mas abajo.
+- SONIDO PC: latencia del sonido (automatica, baja o alta) y salida de sonido (estereo o mono), que se notan al
+  momento; SISTEMA DE AUDIO (AUTO, WASAPI, DIRECTSOUND o WINMM; ver "Sonido" arriba) y REGISTRO (F1-06.LOG) (SI o
+  NO), que se aplican al reiniciar el juego: los valores que aun no estan en uso lo dicen con AL REINICIAR. Solo en
+  el menu principal.
 En la pausa de la carrera, OPCIONES lleva directamente la entrada $graficosPc (debajo de OPCIONES DE PANTALLA) con las
 mismas nueve filas, sin VALORES POR DEFECTO; y el menu de pausa tiene, debajo de REPLAY, la entrada MODO FOTO (PHOTO
 MODE; ver "Teclas", F8).
@@ -655,7 +673,7 @@ camara lenta. Lo que sabemos hasta ahora:
 - Segun los jugadores (RecompLauncher, "va bien", sin cifras): Core i5-6600K + GTX 1080, Ryzen 5 3400G + RX 6600,
   Ryzen 5 5600GT con su grafica integrada, Ryzen 5 5500, Ryzen 7 5700X, Core i5-14600K, Xeon E5-2667 v4, entre
   otros. Con problemas: un portatil con Ryzen 5 3500U (Vega 8, 6 GB de RAM).
-Tarjeta grafica: cualquiera con Vulkan; con los valores de serie (supersampling x2, doble resolucion apagada) va
+Tarjeta grafica: cualquiera con Vulkan; con los valores de serie (supersampling x2, resolucion PS2) va
 bien hasta con la grafica integrada de un Ryzen 5 5600GT, segun su jugador.
 
 Rendimiento: el juego va a 50 fotogramas por segundo, como el original. La salida con los 22 coches es el momento
@@ -663,7 +681,7 @@ mas exigente: con el plan de energia Equilibrado de Windows y otros programas ab
 su frecuencia y la salida caer a unos 42-45 fotogramas por segundo durante unos segundos. Para ir siempre a 50,
 usa el plan Alto rendimiento (Configuracion > Sistema > Energia) o cierra lo que no uses mientras juegas.
 - Deja el dibujo de los graficos en GPU (el de serie); el modo Software (CPU) es mucho mas lento.
-- El supersampling y la doble resolucion solo cargan la tarjeta grafica: subelos si le sobra, bajalos si va muy
+- El supersampling y la resolucion (2X o 4X) solo cargan la tarjeta grafica: subelos si le sobra, bajalos si va muy
   cargada. Con un procesador justo no ayudan.
 - Programas de captura o streaming (Sunshine, OBS...): en la 1.1.2, con Sunshine abierto en el PC de un jugador, los
   menus iban a tirones porque el juego esperaba a la tarjeta grafica en cada imagen. Desde la 1.1.3 ya no espera
@@ -761,11 +779,13 @@ folder when updating.
   hard, 100), for online play, the port (red_puerto), the picture quality (red_calidad: baja, media or alta)
   and whether it accepts public addresses (red_publicas), and the button for each driving action (boton_acelerar,
   boton_frenar, boton_subir_marcha, boton_bajar_marcha, boton_mirar_atras and boton_camara: cruz, cuadrado,
-  circulo, l1, r1, l2, r2 or triangulo). The online play password
+  circulo, l1, r1, l2, r2 or triangulo) and the right stick camera (camara_orbital = 1, the default; 0 removes
+  it; invertir_stick_derecho = 0, the default; 1 swaps left and right in the chase cameras) and the stick dead zone
+  (zona_muerta = auto, the default: controls.ini's; 0 to 30, in %, in steps of 5). The online play password
   is never saved. Each option
   is explained inside (in Spanish); delete the file to go back to the default values. The easiest way is to
-  change them from the game's own menu (OPTIONS > PC OPTIONS: PC GRAPHICS, PC DISPLAY, PC SETTINGS, PC CONTROLS
-  and PC NETPLAY, see below), which saves this file.
+  change them from the game's own menu (OPTIONS > PC OPTIONS: PC GRAPHICS, PC DISPLAY, PC SETTINGS, PC CONTROLS,
+  PC NETPLAY and PC SOUND, see below), which saves this file.
 - config\controls.ini: the controls (gamepad, keyboard and steering wheel). It is also explained inside. To play
   two players on split screen (SPLIT SCREEN), add at the end a [jugador2] section with the second player's
   gamepad (mando = 1, the second gamepad) or their keys (cruz = tecla:M, ...); without it the game asks for the
@@ -790,7 +810,7 @@ folder when updating.
   https://github.com/KevinL50-sysadmin/F1-06-PC/issues (a GitHub account is needed), say what was happening and
   attach F1-06.log. The log may contain your Windows user name in its paths.
   Sound: the game tries WASAPI, then DirectSound, then WinMM, and keeps the first one that plays. With
-  audio_backend in config\settings.ini (auto, wasapi, directsound or winmm; variable PS2X_AUDIO_BACKEND) the
+  AUDIO SYSTEM in PC SOUND (on restart) or audio_backend in config\settings.ini (auto, wasapi, directsound or winmm; variable PS2X_AUDIO_BACKEND) the
   chosen one goes first and the others stay as fallback. The [audio] lines in the log say which one opened. No
   sound on Linux (Proton or Wine): try audio_backend = directsound or winmm and, if nothing changes, send F1-06.log.
   No sound or damaged data (above all if you copied the disc with Proton or Wine before this version, issue #3):
@@ -815,11 +835,12 @@ folder when updating.
 PC options inside the game
 --------------------------
 In OPTIONS in the main menu, below the display options (OPCIONES DE PANTALLA in Spanish), is the PC OPTIONS entry
-(OPCIONES PC if the game is in Spanish). It leads to five pages: PC GRAPHICS (GRAFICOS PC), PC DISPLAY (PANTALLA
-PC), PC SETTINGS (AJUSTES PC), PC CONTROLS (CONTROLES PC) and PC NETPLAY (JUEGO EN RED PC); cross enters the chosen page and, when leaving it
+(OPCIONES PC if the game is in Spanish). It leads to six pages: PC GRAPHICS (GRAFICOS PC), PC DISPLAY (PANTALLA
+PC), PC SETTINGS (AJUSTES PC), PC CONTROLS (CONTROLES PC), PC NETPLAY (JUEGO EN RED PC) and PC SOUND (SONIDO PC);
+cross enters the chosen page and, when leaving it
 (accept or back), you return to this list. Each page has at the end a DEFAULT VALUES row (left or right) that
 sets the options of that page back to their defaults.
-- PC GRAPHICS: image filter, supersampling, double resolution, vertical sync, FPS counter, screen mode, master
+- PC GRAPHICS: image filter, supersampling, resolution (PS2, 2X or 4X), vertical sync, FPS counter, screen mode, master
   volume, CAR DETAIL and SCENERY DISTANCE. CAR DETAIL: AS ON PS2 (the default: each car switches to a simpler
   model at 20, 40 and 60 m, as on the console), REDUCED (at less than half those distances, like the earlier
   versions of the port), HIGH (at twice the distance of the PS2) and MAXIMUM (all cars with the close-up model,
@@ -836,8 +857,7 @@ sets the options of that page back to their defaults.
 - PC DISPLAY: picture shape (automatic, 4:3, 16:9 or square pixels), window size (the usual ones that fit on your
   desktop; it counts in windowed mode) and graphics renderer (GPU or CPU: it applies when the game is restarted,
   and the value not yet in use says so with ON RESTART).
-- PC SETTINGS: skip intro videos, audio latency (automatic, low or high), sound output (stereo or mono),
-  vibration, colour blindness filter, photo key, race HUD (full, minimal or hidden), HUD key, fast loading (on by
+- PC SETTINGS: skip intro videos, vibration, colour blindness filter, photo key, race HUD (full, minimal or hidden), HUD key, fast loading (on by
   default: loading a race takes about 2 s less, going back to the menu about 3.5 s less and the start up to the
   presentation about 15 s less; the fades and the tips are shown the same), field of view (NORMAL or from +5 % to
   +30 %: the race cameras, such as the cockpit, the nose or the chase one, see more to the sides; the HUD and the
@@ -855,6 +875,18 @@ sets the options of that page back to their defaults.
   are progressive. Reverse is still holding the brake with the car stopped. It is separate from controls.ini (which
   says which PC button or key is each PS2 button). In RecompLauncher it is "Driving controls", with four complete
   layouts.
+  The RIGHT STICK CAMERA row (ON by default; camara_orbital in settings.ini, "Right stick camera" in
+  RecompLauncher): while driving, in every mode, the right stick turns the camera: in the two chase cameras the
+  view turns where you push (right takes the camera to the car's left side, left to its right side) and back looks
+  behind (the car from the front); in the cockpit, helmet, nose and T-Cam cameras the driver's head looks where you
+  push (up to 90 degrees, 45 in the T-Cam) and back is LOOK BEHIND. The turn follows how far you push the stick and, when you let go, the
+  camera goes back behind the car (the head, to the front). Look behind, replays and photo mode work as always; in
+  the pause the camera stays as it was. OFF removes it. INVERT RIGHT STICK (OFF by default; invertir_stick_derecho
+  in settings.ini, "Invert right stick" in RecompLauncher): ON swaps left and right in the chase cameras only; the cockpit
+  views never change. STICK DEAD ZONE (AUTO by
+  default; zona_muerta in settings.ini, "Stick dead zone" in RecompLauncher): how far the stick moves before the car
+  steers; AUTO uses controls.ini's (0.15) and 0 % to 30 % replaces it for both players at once. Lower is more
+  responsive; if the car steers by itself with the stick released, raise it.
 - PC NETPLAY: HOST (OFF or ON), port, picture quality (low, medium or high) and PUBLIC ADDRESSES (NO or YES);
   STATE (off, waiting for the guest, guest connected or could not start; its help, below, gives the reason for
   the failure or the address of the connected guest) and ADDRESS (this PC's and the port), which only inform
@@ -862,6 +894,9 @@ sets the options of that page back to their defaults.
   (8 to 32 characters) and left or right sets it to RANDOM (a new one when turned on). With the host on, the
   port, the quality and the public addresses do not change (they apply when it is turned on): turn it off first.
   Its DEFAULT VALUES resets those three. See "Online play" below.
+- PC SOUND: audio latency (automatic, low or high) and sound output (stereo or mono), which show at once; AUDIO
+  SYSTEM (AUTO, WASAPI, DIRECTSOUND or WINMM; see "Sound" above) and LOG FILE (F1-06.LOG) (ON or OFF), which apply
+  when the game is restarted: the values not yet in use say so with ON RESTART. Only in the main menu.
 In the race pause, OPTIONS leads directly to the PC GRAPHICS entry (below the display options) with the same nine
 rows, without DEFAULT VALUES; and the pause menu has, below REPLAY, the PHOTO MODE entry (see "Keys", F8).
 It works like the rest of the game's options (d-pad up and down to choose, left and right to change); the changes
@@ -1033,7 +1068,7 @@ motion. What we know so far:
 - Reported by players (RecompLauncher, "runs well", no figures): Core i5-6600K + GTX 1080, Ryzen 5 3400G + RX
   6600, Ryzen 5 5600GT with its integrated graphics, Ryzen 5 5500, Ryzen 7 5700X, Core i5-14600K, Xeon E5-2667 v4,
   among others. With problems: a laptop with a Ryzen 5 3500U (Vega 8, 6 GB of RAM).
-Graphics card: any with Vulkan; with the default values (supersampling x2, double resolution off) even the
+Graphics card: any with Vulkan; with the default values (supersampling x2, resolution PS2) even the
 integrated graphics of a Ryzen 5 5600GT runs well, according to its player.
 
 Performance: the game runs at 50 frames per second, like the original. The start with the 22 cars is the most
@@ -1041,7 +1076,7 @@ demanding moment: with the Balanced power plan of Windows and other programs ope
 frequency and the start drop to about 42-45 frames per second for a few seconds. To always run at 50, use the
 High performance plan (Settings > System > Power) or close what you do not use while playing.
 - Keep the graphics renderer on GPU (the default); the Software (CPU) mode is much slower.
-- Supersampling and double resolution only load the graphics card: raise them if it has room, lower them if it is
+- Supersampling and resolution (2X or 4X) only load the graphics card: raise them if it has room, lower them if it is
   very busy. With a processor that is just enough they do not help.
 - Capture or streaming tools (Sunshine, OBS...): on 1.1.2, with Sunshine open on a player's PC, the menus stuttered
   because the game waited for the graphics card on every picture. Since 1.1.3 it no longer waits when the card

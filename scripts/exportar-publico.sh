@@ -51,6 +51,7 @@ revisados=(
     gpu/pgs_puente/CMakeLists.txt gpu/pgs_puente/LICENSE.txt gpu/pgs_puente/compilar.cmd
     gpu/pgs_puente/compose_circuits.comp gpu/pgs_puente/pgs_puente.cpp gpu/pgs_puente/pgs_puente.h
     gpu/pgs_puente/pgs_readback_ring.h
+    gpu/pgs_puente/parches-pgs/0001-salida-4x.patch gpu/pgs_puente/parches-pgs/README.md
     docs/lanzamiento/img/cockpit-hud.png docs/lanzamiento/img/cockpit-start-lights.png
     docs/lanzamiento/img/grid-22-cars-aerial.png docs/lanzamiento/img/menu-pc-graphics.png
     docs/lanzamiento/img/replay-tv-camera.png docs/lanzamiento/img/cabecera-readme.png
@@ -72,6 +73,7 @@ revisados=(
     scripts/probar-controles.cpp scripts/probar-controles.sh scripts/probar-red.ps1 scripts/prueba_ipu.cpp scripts/prueba_tablas_gs.cpp scripts/prueba_vu1.cmd
     scripts/probar-contextos.cpp scripts/probar-contextos.sh scripts/prueba_sonda_p0.cpp scripts/prueba_sonda_solape.cpp
     scripts/prueba_vblank_elastico.cpp
+    scripts/probar-camara.cpp scripts/probar-camara.sh scripts/probar-tcam.cpp scripts/probar-tcam.sh
     scripts/prueba_vu1.cpp scripts/recortar.ps1 scripts/simbolizar.ps1 scripts/tanda-tarjeta.ps1 scripts/teclas.ps1 scripts/vu_dis.py
     scripts/wav_chasquidos.py scripts/wav_comparar.py scripts/wav_niveles.py scripts/wav_recortar.py
     scripts/wav_vs_pss.py

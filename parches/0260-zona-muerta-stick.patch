@@ -1,0 +1,292 @@
+diff --git a/ps2xRuntime/src/lib/ps2_options.cpp b/ps2xRuntime/src/lib/ps2_options.cpp
+index ae224ad..086ffcb 100644
+--- a/ps2xRuntime/src/lib/ps2_options.cpp
++++ b/ps2xRuntime/src/lib/ps2_options.cpp
+@@ -410,6 +410,15 @@ namespace ps2x
+              "Invertir el stick derecho de la camara: 0 = literal (a la izquierda, la camara va a la izquierda del\n"
+              "coche; atras, mira hacia atras; en el cockpit la cabeza mira hacia donde se empuja); 1 = izquierda y\n"
+              "derecha al reves."},
++            // opciones-nativas T1 (S2, issue #4): the stick dead zone, the last row of PC CONTROLS; applied live
++            // (ps2x::setStickDeadZone). Named choices: the game's row number is the position (0 auto ... 7 = 30).
++            {"zona_muerta", "PS2X_ZONA_MUERTA", "auto",
++             {{"auto", "auto"}, {"0", "0"}, {"5", "5"}, {"10", "10"}, {"15", "15"}, {"20", "20"}, {"25", "25"},
++              {"30", "30"}},
++             0, 0,
++             "Zona muerta del stick (lo que hay que moverlo antes de que el coche gire), para los dos jugadores:\n"
++             "auto = la zona_muerta de controls.ini; 0 a 30 = ese porcentaje (de 5 en 5). Menos, mas respuesta; si el\n"
++             "coche gira solo con el stick suelto, subela."},
+         };
+         return specs;
+     }
+@@ -827,7 +836,7 @@ namespace ps2x
+             {"red_puerto", "red_calidad", "red_publicas"},
+             {}, // 5: the PC OPTIONS list
+             {"boton_acelerar", "boton_frenar", "boton_subir_marcha", "boton_bajar_marcha", "boton_mirar_atras",
+-             "boton_camara", "camara_orbital", "invertir_stick_derecho"},
++             "boton_camara", "camara_orbital", "invertir_stick_derecho", "zona_muerta"},
+         };
+         return page > 0 && static_cast<size_t>(page) < pages.size() ? pages[static_cast<size_t>(page)] : pages[0];
+     }
+diff --git a/ps2xRuntime/src/lib/ps2_options_menu.cpp b/ps2xRuntime/src/lib/ps2_options_menu.cpp
+index 02e6f34..118e7e9 100644
+--- a/ps2xRuntime/src/lib/ps2_options_menu.cpp
++++ b/ps2xRuntime/src/lib/ps2_options_menu.cpp
+@@ -205,7 +205,13 @@ namespace
+               // revision-usuario-24nov T6 (S4).
+               {"invertir_stick_derecho", "Invertir stick derecho", {{"0", "No"}, {"1", "Sí"}},
+                "No: literal (a la izquierda, la cámara va a la izquierda del coche; atrás, mira hacia atrás; en el "
+-               "cockpit, la cabeza mira hacia donde se empuja). Sí: izquierda y derecha al revés."}}},
++               "cockpit, la cabeza mira hacia donde se empuja). Sí: izquierda y derecha al revés."},
++              // opciones-nativas T1 (S2).
++              {"zona_muerta", "Zona muerta del stick",
++               {{"auto", "Auto (la de controls.ini)"}, {"0", "0 %"}, {"5", "5 %"}, {"10", "10 %"}, {"15", "15 %"},
++                {"20", "20 %"}, {"25", "25 %"}, {"30", "30 %"}},
++               "Cuánto hay que mover el stick antes de que el coche gire, para los dos jugadores. Menos, más "
++               "respuesta; si el coche gira solo con el stick suelto, súbela."}}},
+         };
+         return list;
+     }
+@@ -481,6 +487,8 @@ namespace
+             ps2x::iop::setSpu2OutputMono(valueOf(model.current, "audio_mono") == "1");
+         if (changed("vibracion"))
+             ps2x::setRumbleIntensity(std::atoi(valueOf(model.current, "vibracion").c_str()));
++        if (changed("zona_muerta"))
++            ps2x::setStickDeadZone(ps2x::stickDeadZoneFromText(valueOf(model.current, "zona_muerta").c_str()));
+         if (changed("daltonismo"))
+         {
+             ps2x::ColorVision vision = ps2x::ColorVision::Normal;
+diff --git a/ps2xRuntime/src/lib/ps2_pad.cpp b/ps2xRuntime/src/lib/ps2_pad.cpp
+index b854582..dd9c4fd 100644
+--- a/ps2xRuntime/src/lib/ps2_pad.cpp
++++ b/ps2xRuntime/src/lib/ps2_pad.cpp
+@@ -780,7 +780,8 @@ namespace
+             if (!f.gamepad)
+                 return 0.0f;
+             const float v = padAxis(f, s.code) * (s.mode == '-' ? -1.0f : 1.0f);
+-            return v > 0.0f ? deadzoned(v, cfg.deadzone) : 0.0f;
++            // opciones-nativas T1 (S2): settings.ini zona_muerta, when not auto, replaces controls.ini's.
++            return v > 0.0f ? deadzoned(v, ps2x::effectiveStickDeadZone(ps2x::stickDeadZone(), cfg.deadzone)) : 0.0f;
+         }
+         case SourceKind::WheelAxis:
+         {
+@@ -1066,6 +1067,47 @@ namespace ps2x
+         return rumblePercent();
+     }
+ 
++    namespace
++    {
++        // opciones-nativas T1 (S2): settings.ini zona_muerta; -2 until the first read of PS2X_ZONA_MUERTA (as
++        // g_rumblePercent), -1 auto (controls.ini's), 0-30 %.
++        constexpr int kStickDeadZoneUnread = -2;
++        std::atomic<int> g_stickDeadZonePercent{kStickDeadZoneUnread};
++    }
++
++    int stickDeadZoneFromText(const char *text)
++    {
++        if (text == nullptr || *text == '\0')
++            return -1;
++        char *end = nullptr;
++        const long value = std::strtol(text, &end, 10);
++        if (end == text || *end != '\0' || value < 0)
++            return -1;
++        return static_cast<int>(std::min<long>(value, 30));
++    }
++
++    float effectiveStickDeadZone(int percent, float fromControls)
++    {
++        return percent < 0 ? fromControls : static_cast<float>(std::min(percent, 30)) / 100.0f;
++    }
++
++    void setStickDeadZone(int percent)
++    {
++        g_stickDeadZonePercent.store(percent < 0 ? -1 : std::min(percent, 30), std::memory_order_relaxed);
++    }
++
++    int stickDeadZone()
++    {
++        int percent = g_stickDeadZonePercent.load(std::memory_order_relaxed);
++        if (percent == kStickDeadZoneUnread)
++        {
++            const int fromEnvironment = stickDeadZoneFromText(std::getenv("PS2X_ZONA_MUERTA"));
++            g_stickDeadZonePercent.compare_exchange_strong(percent, fromEnvironment, std::memory_order_relaxed);
++            percent = g_stickDeadZonePercent.load(std::memory_order_relaxed);
++        }
++        return percent;
++    }
++
+     void setPadPortRumble(int port, float smallMotor, float largeMotor)
+     {
+         const int percent = rumblePercent();
+diff --git a/ps2xRuntime/src/lib/ps2_pad_players.h b/ps2xRuntime/src/lib/ps2_pad_players.h
+index 717e85e..1f06a7e 100644
+--- a/ps2xRuntime/src/lib/ps2_pad_players.h
++++ b/ps2xRuntime/src/lib/ps2_pad_players.h
+@@ -52,6 +52,15 @@ namespace ps2x
+     // Patch 0175: that percentage now (the native wheel's force follows it too).
+     int rumbleIntensity();
+ 
++    // opciones-nativas T1 (S2, issue #4): settings.ini zona_muerta. stickDeadZoneFromText: PS2X_ZONA_MUERTA as a
++    // percentage 0-30, -1 (auto: controls.ini's zona_muerta) when unset, "auto", negative or not a number.
++    // effectiveStickDeadZone: the dead zone (0..1) of a stick axis with that percentage. setStickDeadZone: any thread,
++    // every player, from the next read of the pads; stickDeadZone: the percentage now (-1 auto).
++    int stickDeadZoneFromText(const char *text);
++    float effectiveStickDeadZone(int percent, float fromControls);
++    void setStickDeadZone(int percent);
++    int stickDeadZone();
++
+     // Patch 0174 (T2 of odd/tasks/volante-nativo.md): bytes 0-20 of player 1's DualShock 2 report from a wheel state
+     // alone (no keys, no gamepad), as the game's pad gets it with controles.ini = iniText. wheelFeedsPad: the wheel as
+     // stick (F1_VOLANTE_STICK=1, or no native wheel); false: the game reads the wheel itself and the pad ignores it.
+diff --git a/ps2xTest/src/pad_input_tests.cpp b/ps2xTest/src/pad_input_tests.cpp
+index b7fbf89..674cfab 100644
+--- a/ps2xTest/src/pad_input_tests.cpp
++++ b/ps2xTest/src/pad_input_tests.cpp
+@@ -698,6 +698,31 @@ void register_pad_input_tests()
+             t.Equals(ps2x::rumbleIntensityFromText("150"), 100, "clamped to 100");
+         });
+ 
++        // opciones-nativas T1 (S2, issue #4): settings.ini zona_muerta = auto keeps controls.ini's stick dead zone;
++        // 0-30 replaces it (in percent) for every player, live.
++        tc.Run("the settings.ini stick dead zone replaces controls.ini's, auto keeps it", [](TestCase &t)
++               {
++            t.Equals(ps2x::stickDeadZoneFromText("auto"), -1, "auto");
++            t.Equals(ps2x::stickDeadZoneFromText(nullptr), -1, "unset: auto");
++            t.Equals(ps2x::stickDeadZoneFromText(""), -1, "empty: auto");
++            t.Equals(ps2x::stickDeadZoneFromText("mucha"), -1, "not a number: auto");
++            t.Equals(ps2x::stickDeadZoneFromText("0"), 0, "0 %");
++            t.Equals(ps2x::stickDeadZoneFromText("25"), 25, "25 %");
++            t.Equals(ps2x::stickDeadZoneFromText("80"), 30, "clamped to 30 %");
++            t.Equals(ps2x::stickDeadZoneFromText("-5"), -1, "negative: auto");
++            t.Equals(ps2x::effectiveStickDeadZone(-1, 0.15f), 0.15f, "auto: controls.ini's");
++            t.Equals(ps2x::effectiveStickDeadZone(0, 0.15f), 0.0f, "0 %: none");
++            t.IsTrue(std::fabs(ps2x::effectiveStickDeadZone(5, 0.15f) - 0.05f) < 1e-6f, "5 %");
++            t.IsTrue(std::fabs(ps2x::effectiveStickDeadZone(30, 0.02f) - 0.30f) < 1e-6f, "30 %");
++            ps2x::setStickDeadZone(10);
++            t.Equals(ps2x::stickDeadZone(), 10, "set live: 10 %");
++            ps2x::setStickDeadZone(-1);
++            t.Equals(ps2x::stickDeadZone(), -1, "back to auto");
++            ps2x::setStickDeadZone(99);
++            t.Equals(ps2x::stickDeadZone(), 30, "clamped to 30 %");
++            ps2x::setStickDeadZone(-1);
++        });
++
+         // revision-usuario-24nov T3 (S3): the photo mode and the pauses stop the motors at once and forget the game's
+         // last command; after them only the game's next command moves them again.
+         tc.Run("the rumble gate passes the game's commands once each while running", [](TestCase &t)
+diff --git a/ps2xTest/src/ps2_options_menu_tests.cpp b/ps2xTest/src/ps2_options_menu_tests.cpp
+index fc4a6d4..f86dd6a 100644
+--- a/ps2xTest/src/ps2_options_menu_tests.cpp
++++ b/ps2xTest/src/ps2_options_menu_tests.cpp
+@@ -334,8 +334,8 @@ void register_ps2_options_menu_tests()
+             // revision-usuario-24nov T6 (S4): invert the right stick, the eighth.
+             t.IsTrue(ps2x::gameOptionsPageKeys(6) == Keys{"boton_acelerar", "boton_frenar", "boton_subir_marcha",
+                                                            "boton_bajar_marcha", "boton_mirar_atras", "boton_camara",
+-                                                           "camara_orbital", "invertir_stick_derecho"},
+-                     "PC CONTROLS: its eight rows");
++                                                           "camara_orbital", "invertir_stick_derecho", "zona_muerta"},
++                     "PC CONTROLS: its nine rows (opciones-nativas T1: the stick dead zone, the ninth)");
+             t.IsTrue(ps2x::gameOptionsPageKeys(0).empty() && ps2x::gameOptionsPageKeys(5).empty() &&
+                          ps2x::gameOptionsPageKeys(7).empty() && ps2x::gameOptionsPageKeys(-1).empty(),
+                      "the game's own page, the PC OPTIONS list and unknown pages: none");
+@@ -934,7 +934,8 @@ void register_ps2_options_menu_tests()
+             t.Equals(bad.values.at("invertir_stick_derecho"), std::string("0"), "and takes the default");
+ 
+             const std::vector<std::string> &keys = ps2x::gameOptionsPageKeys(6);
+-            t.IsTrue(!keys.empty() && keys.back() == "invertir_stick_derecho", "the last row of PC CONTROLS");
++            t.IsTrue(keys.size() > 7u && keys[7] == "invertir_stick_derecho",
++                     "the eighth row of PC CONTROLS, before the stick dead zone");
+ 
+             ps2x::OptionsMenuModel model = ps2x::makeOptionsMenuModel(
+                 "boton_acelerar = r2\nboton_frenar = l2\nboton_subir_marcha = cruz\nboton_bajar_marcha = cuadrado\n"
+@@ -975,6 +976,76 @@ void register_ps2_options_menu_tests()
+             }
+         });
+ 
++        // opciones-nativas T1 (S2, issue #4): the stick dead zone, the last row of PC CONTROLS: auto (controls.ini's
++        // zona_muerta, the default; a settings.ini without the key gets it too) or 0-30 % in steps of 5. Named
++        // choices, so the game's row number is the position: 0 = auto, 1 = 0 %, ..., 7 = 30 %.
++        tc.Run("the zona_muerta option has its default, variable, checks, number and PC CONTROLS row", [](TestCase &t)
++        {
++            t.Equals(ps2x::parseOptions("").values.at("zona_muerta"), std::string("auto"), "auto by default");
++            t.Equals(fileValue("", "zona_muerta", true), std::string("auto"), "also in development");
++            const ps2x::OptionsFile older = ps2x::parseOptions("camara_orbital = 1\ninvertir_stick_derecho = 0\n");
++            t.IsTrue(older.warnings.empty(), "a file of an older version gives no warning");
++            t.Equals(older.values.at("zona_muerta"), std::string("auto"), "and its players keep controls.ini's");
++            t.IsTrue(contains(ps2x::defaultOptionsText(false), "zona_muerta = auto\n"), "the template has it");
++
++            const auto variableOf = [](const ps2x::OptionsFile &file)
++            {
++                std::string variable = "<none>";
++                for (const ps2x::EnvironmentSetting &setting : ps2x::optionsEnvironment(file, environmentOf({})))
++                    if (setting.variable == "PS2X_ZONA_MUERTA")
++                        variable = setting.value;
++                return variable;
++            };
++            const ps2x::OptionsFile ten = ps2x::parseOptions("zona_muerta = 10\n");
++            t.IsTrue(ten.warnings.empty(), "a valid value gives no warning");
++            t.Equals(variableOf(ten), std::string("10"), "zona_muerta = 10 -> PS2X_ZONA_MUERTA=10");
++            t.Equals(variableOf(ps2x::parseOptions("zona_muerta = AUTO\n")), std::string("auto"), "case-insensitive");
++            t.Equals(variableOf(ps2x::parseOptions("")), std::string("auto"), "no key -> PS2X_ZONA_MUERTA=auto");
++            for (const char *badValue : {"7", "35", "-5", "0.15", "mucha"})
++            {
++                const ps2x::OptionsFile bad = ps2x::parseOptions(std::string("zona_muerta = ") + badValue + "\n");
++                t.Equals(bad.warnings.size(), size_t{1u}, std::string("zona_muerta = ") + badValue + " warns");
++                t.Equals(bad.values.at("zona_muerta"), std::string("auto"), "and takes the default");
++            }
++
++            const std::vector<std::string> &keys = ps2x::gameOptionsPageKeys(6);
++            t.IsTrue(!keys.empty() && keys.back() == "zona_muerta", "the last row of PC CONTROLS");
++
++            ps2x::OptionsMenuModel model = ps2x::makeOptionsMenuModel(
++                "boton_acelerar = r2\nboton_frenar = l2\nboton_subir_marcha = cruz\nboton_bajar_marcha = cuadrado\n"
++                "invertir_stick_derecho = 1\nzona_muerta = 5\n", false, {},
++                environmentOf({}));
++            t.Equals(model.current.at("zona_muerta"), std::string("5"), "5 % read from the file");
++            float value = -99.0f;
++            t.IsTrue(ps2x::menuOptionNumber(model, "zona_muerta", value), "a number for the game's row");
++            t.Equals(value, 2.0f, "5 % is the third value (auto, 0, 5)");
++            t.IsTrue(ps2x::setMenuOptionNumber(model, "zona_muerta", 0.0f), "auto");
++            t.Equals(model.current.at("zona_muerta"), std::string("auto"), "is auto");
++            t.IsTrue(ps2x::setMenuOptionNumber(model, "zona_muerta", 7.0f), "the last value");
++            t.Equals(model.current.at("zona_muerta"), std::string("30"), "is 30 %");
++            t.IsFalse(ps2x::setMenuOptionNumber(model, "zona_muerta", 8.0f), "nothing past 30 %");
++            t.Equals(model.current.at("zona_muerta"), std::string("30"), "stays 30 %");
++            t.Equals(model.current.at("boton_acelerar"), std::string("r2"), "no button moved");
++            t.Equals(model.current.at("invertir_stick_derecho"), std::string("1"), "nor the stick row");
++            const std::string saved = ps2x::rewriteOptionsText("vsync = 0\n", ps2x::menuValuesToSave(model), false);
++            t.IsTrue(contains(saved, "\nzona_muerta = 30\n"), "the page writes it as its own key line");
++
++            // PRESERVE: a swap of buttons on the same page still swaps and leaves the dead zone as it is.
++            t.IsTrue(ps2x::setMenuOption(model, "boton_frenar", "r2"), "brake takes R2");
++            t.Equals(model.current.at("boton_acelerar"), std::string("l2"), "accelerate takes brake's L2");
++            t.Equals(model.current.at("zona_muerta"), std::string("30"), "the dead zone is not touched by the swap");
++            // PC CONTROLS > DEFAULT VALUES: auto again.
++            ps2x::resetMenuOptionsToDefaults(model, keys);
++            t.Equals(model.current.at("zona_muerta"), std::string("auto"), "DEFAULT VALUES makes it auto");
++
++            const Environment environment = {{"PS2X_ZONA_MUERTA", "20"}};
++            const ps2x::OptionsMenuModel forced = ps2x::makeOptionsMenuModel(
++                "zona_muerta = 5\n", false, ps2x::optionsForcedByEnvironment(environmentOf(environment)),
++                environmentOf(environment));
++            t.Equals(forced.current.at("zona_muerta"), std::string("20"), "PS2X_ZONA_MUERTA=20 wins over the file");
++            t.IsTrue(forced.forced.count("zona_muerta") != 0u, "and the row cannot change it");
++        });
++
+         // Controles personalizados T1 (S1): the button of each driving action, one of cross, square, circle, L1, R1, L2,
+         // R2 and (controles-en-carrera T3) triangle; the original game's by default.
+         tc.Run("the driving button options have their defaults, variables, checks and numbers", [](TestCase &t)
+diff --git a/ps2xTest/src/ps2_user_paths_tests.cpp b/ps2xTest/src/ps2_user_paths_tests.cpp
+index 8f97cf6..6123f35 100644
+--- a/ps2xTest/src/ps2_user_paths_tests.cpp
++++ b/ps2xTest/src/ps2_user_paths_tests.cpp
+@@ -748,8 +748,8 @@ void register_ps2_user_paths_tests()
+                          std::string("key line of ") + spec.key);
+                 t.IsTrue(spec.comment != nullptr && spec.comment[0] != '\0', std::string("comment of ") + spec.key);
+             }
+-            t.Equals(ps2x::optionSpecs().size(), size_t{39},
+-                     "thirty-nine options (fase 5: fifteen more; lejania: two; vigilante: one; controles: six; audio: one; multinucleo: one; camara_orbital: one; invertir_stick_derecho: one)");
++            t.Equals(ps2x::optionSpecs().size(), size_t{40},
++                     "forty options (fase 5: fifteen more; lejania: two; vigilante: one; controles: six; audio: one; multinucleo: one; camara_orbital: one; invertir_stick_derecho: one; zona_muerta: one)");
+ 
+             const std::string development = ps2x::defaultOptionsText(true);
+             const ps2x::OptionsFile parsedDevelopment = ps2x::parseOptions(development, "opciones.ini", true);

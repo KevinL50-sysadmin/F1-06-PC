@@ -75,11 +75,12 @@
     },
     {
       "id": "alta_resolucion",
-      "label": "Double resolution",
-      "help": "Twice the width and height for a sharper picture; it only works with supersampling at 4x or more.",
+      "label": "Resolution",
+      "help": "Picture size: PS2, twice (needs supersampling 4x or more) or four times (needs supersampling 16x; a bigger picture is copied every frame, so it costs more on modest PCs). Without enough supersampling it falls back to the largest size it allows.",
       "choices": [
-        { "label": "Off", "set": { "alta_resolucion": "0" } },
-        { "label": "On", "set": { "alta_resolucion": "1" } }
+        { "label": "PS2", "set": { "alta_resolucion": "0" } },
+        { "label": "2x", "set": { "alta_resolucion": "1" } },
+        { "label": "4x", "set": { "alta_resolucion": "2" } }
       ],
       "defaults": { "alta_resolucion": "0" }
     },
@@ -159,6 +160,42 @@
         { "label": "Triggers: R2/L2 accelerate and brake, Square/X gears, Triangle looks behind (R1 changes the camera)", "set": { "boton_acelerar": "r2", "boton_frenar": "l2", "boton_subir_marcha": "cuadrado", "boton_bajar_marcha": "cruz", "boton_mirar_atras": "triangulo", "boton_camara": "r1" } }
       ],
       "defaults": { "boton_acelerar": "cruz", "boton_frenar": "cuadrado", "boton_subir_marcha": "r2", "boton_bajar_marcha": "l2", "boton_mirar_atras": "r1", "boton_camara": "triangulo" }
+    },
+    {
+      "id": "camara_orbital",
+      "label": "Right stick camera",
+      "help": "While driving, the right stick turns the camera around the car (up to seeing it from the front) and, in the cockpit view, the driver's head to the sides; release it and the camera goes back. Also in the game: OPTIONS > PC OPTIONS > PC CONTROLS, or OPTIONS > PC CONTROLS in the race's pause menu.",
+      "choices": [
+        { "label": "Off", "set": { "camara_orbital": "0" } },
+        { "label": "On", "set": { "camara_orbital": "1" } }
+      ],
+      "defaults": { "camara_orbital": "1" }
+    },
+    {
+      "id": "invertir_stick_derecho",
+      "label": "Invert right stick",
+      "help": "Chase cameras only. Off (default): the view turns where you push the right stick (right takes the camera to the car's left; back looks behind). On: left and right swapped. The cockpit, helmet, nose and T-Cam views never change: the head always looks where you push. Also in the game: OPTIONS > PC OPTIONS > PC CONTROLS, or OPTIONS > PC CONTROLS in the race's pause menu.",
+      "choices": [
+        { "label": "Off", "set": { "invertir_stick_derecho": "0" } },
+        { "label": "On", "set": { "invertir_stick_derecho": "1" } }
+      ],
+      "defaults": { "invertir_stick_derecho": "0" }
+    },
+    {
+      "id": "zona_muerta",
+      "label": "Stick dead zone",
+      "help": "How far the stick moves before the car steers. Auto keeps the zona_muerta of config\\controls.ini (0.15); 0 % to 30 % replaces it for both players. Lower is more responsive; if the car steers by itself with the stick released, raise it. Also in the game: OPTIONS > PC OPTIONS > PC CONTROLS, or OPTIONS > PC CONTROLS in the race's pause menu.",
+      "choices": [
+        { "label": "Auto", "set": { "zona_muerta": "auto" } },
+        { "label": "0 %", "set": { "zona_muerta": "0" } },
+        { "label": "5 %", "set": { "zona_muerta": "5" } },
+        { "label": "10 %", "set": { "zona_muerta": "10" } },
+        { "label": "15 %", "set": { "zona_muerta": "15" } },
+        { "label": "20 %", "set": { "zona_muerta": "20" } },
+        { "label": "25 %", "set": { "zona_muerta": "25" } },
+        { "label": "30 %", "set": { "zona_muerta": "30" } }
+      ],
+      "defaults": { "zona_muerta": "auto" }
     }
   ],
   "looks": {
