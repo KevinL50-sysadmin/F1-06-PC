@@ -12,9 +12,8 @@
 
 # F1 06 PC: a native Windows port of Formula One 06 (PS2) by static recompilation
 
-> **Fan project. Not affiliated with, endorsed by or connected to Sony Interactive Entertainment, SCE Studio Liverpool,
-> Formula One Group, the FIA or any other rights holder.** No game data is distributed: you need your own copy of the
-> game. [Español más abajo](#español).
+> **Fan project. Not affiliated with, endorsed by or connected to Sony Interactive Entertainment, SCE Studio Liverpool, Formula One Group, the FIA or any other rights holder.**
+> No game data is distributed: you need your own copy of the game. [Español más abajo](#español).
 
 **F1 06 PC** turns the European PlayStation 2 release of *Formula One 06* (PAL, SCES-53950) into a native Windows
 program. This is not an emulator running the disc: the game's MIPS code (about 14,000 functions) is translated ahead
@@ -314,9 +313,8 @@ Outline (Windows, from the project root):
 
 ## Español
 
-> **Proyecto de fans. Sin relación con Sony Interactive Entertainment, SCE Studio Liverpool, Formula One Group, la FIA
-> ni ningún otro titular de derechos, ni respaldado por ellos.** No se distribuye nada del juego: necesitas tu propia
-> copia.
+> **Proyecto de fans. Sin relación con Sony Interactive Entertainment, SCE Studio Liverpool, Formula One Group, la FIA ni ningún otro titular de derechos, ni respaldado por ellos.**
+> No se distribuye nada del juego: necesitas tu propia copia.
 
 **F1 06 PC** convierte la edición europea de PlayStation 2 de *Formula One 06* (PAL, SCES-53950) en un programa nativo
 de Windows. No es un emulador que lee el disco: el código MIPS del juego (unas 14.000 funciones) se traduce de
